@@ -1,0 +1,326 @@
+#include "Editor.h"
+#include <cmath>
+
+namespace motor
+{
+namespace
+{
+using namespace juce;
+constexpr int panelWidth = 1120, panelHeight = 742;
+constexpr float tau = MathConstants<float>::twoPi;
+const Colour amber (0xffffa456), aqua (0xff61dbd0), white (0xfff0f1ef),
+             secondary (0xffa4b1bc), dark (0xff101318), rim (0xff394047);
+
+void label (Graphics& g, String text, Rectangle<int> area, float size, Colour colour,
+            Justification alignment = Justification::centred, bool bold = false)
+{
+    g.setColour (colour);
+    g.setFont (FontOptions (size, bold ? Font::bold : Font::plain));
+    g.drawText (text, area, alignment, false);
+}
+
+Point<float> polar (Point<float> c, float radius, float angle)
+{
+    return c + Point<float> (radius * std::sin (angle), -radius * std::cos (angle));
+}
+
+void arc (Graphics& g, Point<float> c, float r, float start, float end, float width, Colour colour)
+{
+    Path path;
+    path.addCentredArc (c.x, c.y, r, r, 0, start, end, true);
+    g.setColour (colour);
+    g.strokePath (path, PathStrokeType (width, PathStrokeType::curved, PathStrokeType::rounded));
+}
+
+void disc (Graphics& g, Point<float> c, float r, Colour top, Colour bottom)
+{
+    g.setGradientFill (ColourGradient (top, c.x, c.y - r, bottom, c.x, c.y + r, false));
+    g.fillEllipse (c.x - r, c.y - r, r * 2, r * 2);
+}
+
+class Dial final : public Slider
+{
+public:
+    Dial (Processor& processor, const String& id, Spec description, String title, Colour colour,
+          bool horizontal)
+        : spec (description), caption (title), accent (colour), wide (horizontal)
+    {
+        setName (processor.state.getParameter (id)->getName (60));
+        setTooltip (getName() + "  /  Double-click to reset");
+        setSliderStyle (RotaryHorizontalVerticalDrag);
+        setTextBoxStyle (NoTextBox, false, 0, 0);
+        setMouseDragSensitivity (200);
+        attachment = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (
+            processor.state, id, *this);
+    }
+
+    void paint (Graphics& g) override
+    {
+        const float r = wide ? 26.f : getWidth() < 90 ? 21.f : 28.f;
+        const Point<float> c (wide ? 31.f : getWidth() * .5f, getHeight() * .5f);
+        const float start = -.39f * tau, end = .39f * tau;
+        const float theta = jmap (float (valueToProportionOfLength (getValue())), start, end);
+        const auto colour = isMouseOverOrDragging() ? accent.brighter (.25f) : accent;
+        const auto half = getHeight() / 2;
+        const int x = wide ? 73 : 0;
+        label (g, caption, { x, wide ? half - 20 : 0, getWidth() - x, 18 }, 13, secondary,
+               wide ? Justification::centredLeft : Justification::centred, true);
+        label (g, displayValue (spec, float (getValue())),
+               { x, wide ? half + 1 : getHeight() - 18, getWidth() - x, 18 },
+               wide ? 17.f : 13.5f, white, wide ? Justification::centredLeft : Justification::centred);
+        arc (g, c, r, start, end, 3, Colour (0xff444b52));
+        const float origin = spec.low == -spec.high ? 0 : start;
+        arc (g, c, r, origin, theta, 3, colour);
+        disc (g, c.translated (0, 2), r - 3, dark, Colour (0xff07090a));
+        disc (g, c, r - 4, Colour (0xff616872), Colour (0xff1a1d21));
+        disc (g, c, r - 5, Colour (0xff383f47), Colour (0xff21262b));
+        g.setColour (colour);
+        g.drawLine ({ polar (c, r * .36f, theta), polar (c, r - 5, theta) }, 2.5f);
+    }
+
+    void mouseEnter (const MouseEvent& e) override { Slider::mouseEnter (e); repaint(); }
+    void mouseExit (const MouseEvent& e) override { Slider::mouseExit (e); repaint(); }
+
+private:
+    Spec spec;
+    String caption;
+    Colour accent;
+    bool wide;
+    std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> attachment;
+};
+
+class Choice final : public Component
+{
+    struct Key final : public Button
+    {
+        Key (String name, Colour colour, int icon) : Button (name), accent (colour), shape (icon) {}
+        void paintButton (Graphics& g, bool over, bool down) override
+        {
+            const bool on = getToggleState();
+            g.setColour (on ? accent : over || down ? rim : Colour (0xff292f35));
+            g.fillRoundedRectangle (getLocalBounds().toFloat().reduced (1), 4);
+            auto ink = on ? dark : white;
+            const int offset = shape >= 0 ? 30 : 0;
+            label (g, getName(), { offset, 0, getWidth() - offset, getHeight() }, 14, ink,
+                   Justification::centred, true);
+            if (shape < 0) return;
+            Path path;
+            const float y = getHeight() / 2.f;
+            for (int n = 0; n <= 48; ++n)
+            {
+                float t = n / 48.f;
+                float a = std::sin (tau * t);
+                if (shape == 1) a = 2 * t - 1;
+                if (shape == 2) a = t < .5f ? 1.f : -1.f;
+                if (shape == 3) a = .76f * (a + .38f * std::sin (3 * tau * t) + .28f * std::sin (2 * tau * t));
+                if (n == 0) path.startNewSubPath (16, y - a * 6);
+                else path.lineTo (16 + t * 23, y - a * 6);
+            }
+            g.setColour (ink);
+            g.strokePath (path, PathStrokeType (1.6f));
+        }
+        Colour accent;
+        int shape;
+    };
+public:
+    Choice (Processor& processor, int layer, Param type, Colour colour)
+        : attachment (*processor.state.getParameter (paramID (layer, type)), [this] (float v)
+        {
+            for (int j = 0; j < 4; ++j) buttons[j]->setToggleState (j == int (v), dontSendNotification);
+        })
+    {
+        const StringArray labels = type == wave ? StringArray { "SINE", "SAW", "SQUARE", "M" }
+                                                : StringArray { "LP 24", "BP 12", "HP 12", "AP 12" };
+        for (int j = 0; j < 4; ++j)
+        {
+            auto* key = buttons.add (new Key (labels[j], colour, type == wave ? j : -1));
+            key->onClick = [this, j] { attachment.setValueAsCompleteGesture (float (j)); };
+            if (type == wave && j == 3) key->setTooltip ("M  /  Inductive motor");
+            addAndMakeVisible (key);
+        }
+        attachment.sendInitialUpdate();
+    }
+    void resized() override
+    {
+        for (int j = 0; j < 4; ++j)
+            buttons[j]->setBounds (j * getWidth() / 4, 0, getWidth() / 4, getHeight());
+    }
+private:
+    OwnedArray<Key> buttons;
+    ParameterAttachment attachment;
+};
+
+void rotor (Graphics& g, Point<float> c, float angle, Colour colour, float hz, int index)
+{
+    const bool running = hz > .1f;
+    const auto ink = running ? colour : colour.withMultipliedSaturation (.45f).darker (.5f);
+    disc (g, c, 46, Colour (0xff080a0d), rim);
+    disc (g, c, 44, dark, Colour (0xff080b0e));
+    for (int j = 0; j < 40; ++j)
+    {
+        const float a = j * tau / 40;
+        g.setColour (j % 5 == 0 ? secondary : rim);
+        g.drawLine ({ polar (c, 42, a), polar (c, j % 5 == 0 ? 38.f : 40.f, a) }, 1);
+    }
+    disc (g, c, 35, Colour (0xff535b65), Colour (0xff262b31));
+    disc (g, c, 33, Colour (0xff20252a), Colour (0xff0f1215));
+    for (int j = 0; j < 12; ++j)
+    {
+        const float a = angle + j * tau / 12;
+        Path blade;
+        blade.startNewSubPath (polar (c, 16, a));
+        blade.lineTo (polar (c, 31, a + .15f));
+        blade.lineTo (polar (c, 31, a + .49f));
+        blade.lineTo (polar (c, 16, a + .33f));
+        blade.closeSubPath();
+        g.setColour (j == 0 ? ink : j % 2 ? Colour (0xff636d75) : Colour (0xff404950));
+        g.fillPath (blade);
+    }
+    arc (g, c, 35, angle + .05f, angle + 1.51f, 2, ink);
+    disc (g, c, 14, rim, dark);
+    label (g, "0" + String (index + 1), { int (c.x) - 14, int (c.y) - 10, 28, 20 },
+           13, running ? white : secondary, Justification::centred, true);
+    label (g, running ? String (hz, 1) + " Hz" : "0.0 Hz",
+           { int (c.x) - 60, int (c.y) + 49, 120, 19 }, 14, running ? colour : secondary);
+}
+}
+
+class Editor::Panel final : public juce::Component, private juce::Timer
+{
+public:
+    explicit Panel (Processor& p) : processor (p)
+    {
+        setSize (panelWidth, panelHeight);
+        setOpaque (true);
+        for (int layer = 0; layer < 2; ++layer)
+        {
+            const int x = 34 + layer * 548;
+            const auto colour = layer == 0 ? amber : aqua;
+            for (auto type : { wave, mode })
+            {
+                auto* selector = controls.add (new Choice (p, layer, type, colour));
+                addAndMakeVisible (selector);
+                if (type == wave) selector->setBounds (x, 266, 504, 37);
+                else selector->setBounds (x + 132, 431, 372, 34);
+            }
+            for (int j = 0; j < 4; ++j)
+            {
+                auto dial = [&] (int param, int left, int top, int w, int h, String name)
+                {
+                    auto* knob = controls.add (new Dial (p, paramID (layer, param), specs[param],
+                                                        name.toUpperCase(), colour, false));
+                    knob->setBounds (left, top, w, h);
+                    addAndMakeVisible (knob);
+                };
+                dial (accel + j, x + 126 * j, 314, 126, 98, specs[accel + j].name);
+                dial (drive + j, x + 126 * j, 472, 126, 98, j == 3 ? "Env depth" : specs[drive + j].name);
+                for (int env = 0; env < 2; ++env)
+                    dial (filterA + env * 4 + j, x + env * 264 + j * 60, 623, 60, 88,
+                          String::charToString ("ADSR"[j]));
+            }
+        }
+        for (int j = 0; j < 2; ++j)
+        {
+            const auto& spec = j == 0 ? crossSpec : masterSpec;
+            auto* knob = controls.add (new Dial (p, spec.id, spec, j == 0 ? "CROSS-MOD" : "MASTER",
+                                                j == 0 ? aqua : white, true));
+            knob->setBounds (748 + j * 191, 9, 174, 72);
+            addAndMakeVisible (knob);
+        }
+        timerCallback();
+        startTimerHz (50);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (dark);
+        // Slotted disc mark
+        const Point<float> centre { 48, 45 };
+        for (int j = 0; j < 8; ++j)
+            arc (g, centre, 21, j * tau / 8, (j + .77f) * tau / 8, 7, j < 4 ? aqua : amber);
+        disc (g, centre, 10, white, secondary);
+        disc (g, centre, 4, dark, dark);
+        label (g, "MotorSynthClone", { 89, 12, 350, 39 }, 33, white, Justification::centredLeft, true);
+        label (g, "8-MOTOR POLYPHONIC SYNTHESIZER", { 91, 50, 335, 20 }, 13, secondary,
+               Justification::centredLeft, true);
+        g.setColour (rim);
+        g.drawVerticalLine (722, 21, 70);
+        g.drawVerticalLine (913, 21, 70);
+        label (g, "AMPLITUDE", { 452, 16, 240, 21 }, 12, secondary, Justification::centredRight, true);
+        label (g, "VOICE 1", { 487, 39, 80, 24 }, 16, amber, Justification::centredRight, true);
+        label (g, "VOICE 2", { 612, 39, 80, 24 }, 16, aqua, Justification::centredRight, true);
+        g.setColour (secondary);
+        g.drawArrow (Line<float> (581, 51, 612, 51), 1.5f, 9, 6);
+        for (int layer = 0; layer < 2; ++layer)
+        {
+            const int x = 18 + 548 * layer;
+            const auto colour = layer == 0 ? amber : aqua;
+            const Rectangle<int> bounds { x, 92, 536, 632 };
+            if (! g.clipRegionIntersects (bounds)) continue;
+            g.setColour (Colour (0xff1c2126));
+            g.fillRoundedRectangle (bounds.toFloat(), 10);
+            g.setColour (rim);
+            g.drawRoundedRectangle (bounds.toFloat(), 10, 1);
+            g.setColour (colour);
+            g.fillRoundedRectangle (float (x + 18), 109, 5, 16, 1);
+            label (g, layer == 0 ? "VOICE 1" : "VOICE 2", { x + 33, 102, 165, 30 },
+                   18, colour, Justification::centredLeft, true);
+            label (g, "MOTOR BANK", { x + 338, 104, 178, 24 }, 13, secondary,
+                   Justification::centredRight, true);
+            for (int j = 0; j < 4; ++j)
+            {
+                const int index = layer * 4 + j;
+                rotor (g, { float (x + 79 + 126 * j), 185 }, angles[index], colour, speeds[index], index);
+            }
+            g.setColour (rim);
+            for (int y : { 420, 579 }) g.drawHorizontalLine (y, float (x + 16), float (x + 520));
+            g.drawVerticalLine (x + 268, 593, 705);
+            label (g, "FILTER", { x + 19, 431, 126, 34 }, 16, colour, Justification::centredLeft, true);
+            for (int j = 0; j < 2; ++j)
+                label (g, j == 0 ? "FILTER ENVELOPE" : "AMP ENVELOPE",
+                       { x + 16 + j * 264, 588, 240, 25 }, 14, colour, Justification::centred, true);
+        }
+    }
+
+private:
+    void timerCallback() override
+    {
+        const auto now = Time::getMillisecondCounterHiRes();
+        const float seconds = jlimit (0.f, .08f, float ((now - previous) * .001));
+        previous = now;
+        for (int j = 0; j < 8; ++j)
+        {
+            const float hz = processor.motorHz (j);
+            if (speeds[j] == 0 && hz == 0) continue;
+            speeds[j] = hz;
+            // Compress audio frequencies to readable speeds on a 50 Hz display.
+            const float turns = std::min (3.6f, .72f * std::log2 (1 + hz / 95));
+            angles[j] = std::fmod (angles[j] + tau * seconds * turns, tau);
+            repaint (44 + (j / 4) * 548 + (j % 4) * 126, 137, 106, 118);
+        }
+    }
+
+    Processor& processor;
+    OwnedArray<Component> controls;
+    TooltipWindow tips { this, 700 };
+    std::array<float, 8> speeds {}, angles {};
+    double previous = 0;
+};
+
+Editor::Editor (Processor& p) : AudioProcessorEditor (p), panel (std::make_unique<Panel> (p))
+{
+    addAndMakeVisible (*panel);
+    setResizable (true, true);
+    setResizeLimits (840, 557, 1680, 1113);
+    getConstrainer()->setFixedAspectRatio (double (panelWidth) / panelHeight);
+    setSize (panelWidth, panelHeight);
+}
+
+Editor::~Editor() = default;
+
+void Editor::resized()
+{
+    panel->setTransform (juce::AffineTransform::scale (getWidth() / float (panelWidth),
+                                                       getHeight() / float (panelHeight)));
+}
+}
