@@ -163,11 +163,11 @@ void couplingAndStrobe()
         Pickups pickups {};
         pickups[src] = { -.75f, 1 };
         for (int dst = 0; dst < 4; ++dst)
-            for (float drift : { 0.f, 50.f, 100.f, 200.f })
+            for (float amount : { 0.f, .25f, .5f, 1.f })
             {
-                const float expected = src == dst ? -.75f : std::abs (src - dst) == 1 ? .02f * drift / 100 : 0;
-                check (std::abs (coupledInput (pickups, dst, drift) - expected) < 1.e-6f,
-                       "Adjacent coils, direction or Drift scaling");
+                const float expected = src == dst ? -.75f : std::abs (src - dst) == 1 ? .08f * amount : 0;
+                check (std::abs (coupledInput (pickups, dst, amount) - expected) < 1.e-6f,
+                       "Adjacent coils, direction or Crosstalk scaling");
             }
     }
     for (int rate : { 44100, 48000, 96000 })
@@ -204,6 +204,60 @@ void couplingAndStrobe()
     advance (e, 1200);
     for (int i = 0; i < 8; ++i)
         check (locked[i].turns != e.rotor (i).turns, "Strobe failed to follow pitch change");
+}
+
+void mechanicalEffects()
+{
+    check (Chassis::limit (1, 0) == 0 && Chassis::limit (1, 1) > Chassis::limit (1, .35f)
+           && std::abs (Chassis::limit (-1000, 1)) <= .45f, "Chassis mute, gain and soft limit");
+
+    for (float rate : { 44100.f, 48000.f, 96000.f })
+    {
+        AnalogDistortion stage;
+        stage.prepare (rate);
+        double power = 0, second = 0, third = 0;
+        for (int n = 0; n < int (rate); ++n)
+        {
+            const double phase = 6.283185307179586 * 440 * n / rate;
+            const float dry = .5f * float (std::sin (phase));
+            const float wet = stage.process (dry, 1);
+            if (n < int (rate / 2)) continue;
+            power += wet * wet;
+            second += wet * std::cos (2 * phase);
+            third += wet * std::sin (3 * phase);
+        }
+        check (std::abs (10 * std::log10 (power * 16 / rate)) < .5, "Distortion RMS compensation");
+        check (std::abs (second) > .002 * rate && std::abs (third) > .005 * rate, "Missing harmonics");
+        check (stage.process (.25f, 0) == .25f && stage.process (0, 1) == 0, "Dry bypass or stale tail");
+    }
+
+    // Use two adjacent motors at zero Drift. Vary one effect at a time.
+    Patch base;
+    base.banks[0][driftAmount] = base.banks[1][driftAmount] = 0;
+    base.chassisResonance = base.crosstalkAmount = 0;
+    for (int effect = 0; effect < 4; ++effect)
+    {
+        Engine dry, wet;
+        auto patch = base;
+        if (effect < 2) patch.distortion[effect] = 1;
+        if (effect == 2) patch.crosstalkAmount = 1;
+        if (effect == 3) patch.chassisResonance = 1;
+        dry.prepare (48000, base);
+        wet.prepare (48000, patch);
+        for (auto* e : { &dry, &wet })
+            for (int note : { 62, 69 }) e->noteOn (1, note, .8f);
+        double left = 0, right = 0;
+        for (int n = 0; n < 12000; ++n)
+        {
+            const auto a = dry.next(), b = wet.next();
+            left += std::abs (a.left - b.left);
+            right += std::abs (a.right - b.right);
+        }
+        check (effect == 1 ? left == 0 : left > .01, "Voice 1 effect isolation");
+        check (effect == 0 ? right == 0 : right > .01, "Voice 2 effect isolation");
+        wet.allOff (1, true);
+        check (wet.next().mono() == 0, "Panic must clear effect tails");
+    }
 }
 
 void modulation()
@@ -560,6 +614,26 @@ void rotorEditor()
     check (panel != nullptr, "Voice mode panel");
     auto* timer = dynamic_cast<juce::Timer*> (panel);
     check (timer != nullptr && timer->getTimerInterval() == 1000 / 60, "60 Hz rotor timer");
+    int position = 74;
+    for (auto spec : { crosstalkSpec, chassisSpec, distortionSpecs[0], distortionSpecs[1] })
+    {
+        auto* param = p.state.getParameter (spec.id);
+        check (param && param->isAutomatable() && param->getParameterIndex() == position,
+               "Effect automation ID or order");
+        check (param->getDefaultValue() == spec.initial && param->convertFrom0to1 (0) == 0
+               && param->convertFrom0to1 (1) == 1, "Normalised effect range");
+        check (std::abs (param->getValueForText (param->getText (.625f, 32)) - .625f) < .0001f,
+               "Effect percentage round trip");
+        auto* parent = position < 76 ? panel : panel->findChildWithID ("motorBank");
+        auto* knob = dynamic_cast<juce::Slider*> (parent->findChildWithID (spec.id));
+        check (knob && knob->isVisible(), "Missing effect encoder");
+        param->setValueNotifyingHost (.75f);
+        check (std::abs (knob->getValue() - .75) < .0001, "Host automation to encoder");
+        knob->setValue (.125, juce::sendNotificationSync);
+        check (param->getValue() == .125f, "Encoder to host automation");
+        param->setValueNotifyingHost (spec.initial);
+        ++position;
+    }
     auto* selector = panel->findChildWithID ("voiceMode");
     auto* button = dynamic_cast<juce::Button*> (selector->findChildWithID ("unison"));
     check (button != nullptr, "Unison switch");
@@ -579,7 +653,7 @@ void rotorEditor()
         check (tab != nullptr, "Missing scope source");
         tab->onClick();
         check (tab->getToggleState(), "Scope source selection");
-        const auto sweep = scope->createComponentSnapshot ({ 302, 13, 760, 90 });
+        const auto sweep = scope->createComponentSnapshot ({ 302, 13, scope->getWidth() - 324, 90 });
         int bright = 0;
         for (int x = 0; x < sweep.getWidth(); ++x)
             for (int y = 0; y < sweep.getHeight(); ++y)
@@ -660,7 +734,7 @@ void scopeFifo()
 void stateAndMono()
 {
     Processor p, mono;
-    check (p.getParameters().size() == 74, "Host parameter count");
+    check (p.getParameters().size() == 78, "Host parameter count");
     juce::AudioBuffer<float> stereo (2, 512), single (1, 512);
     juce::MidiBuffer events;
     auto buses = mono.getBusesLayout();
@@ -678,6 +752,10 @@ void stateAndMono()
 
     set (p, "voiceMode", 1);
     set (p, "v2_detune", 35);
+    set (p, "crosstalkAmount", .625f);
+    set (p, "chassisResonance", 1.f);
+    set (p, "voice1Distortion", .875f);
+    set (p, "voice2Distortion", .125f);
     set (p, "lfo3_target", 13);
     set (p, "lfo3_amount", -67);
     set (p, "dco_noise", 38);
@@ -689,7 +767,9 @@ void stateAndMono()
     for (int i = tree.getNumChildren(); --i >= 0;)
     {
         const auto id = tree.getChild (i).getProperty ("id").toString();
-        if (id.startsWith ("dco_") || id.startsWith ("lfo") || id == "routing"
+        if (id == "crosstalkAmount" || id == "chassisResonance"
+            || id == "voice1Distortion" || id == "voice2Distortion"
+            || id.startsWith ("dco_") || id.startsWith ("lfo") || id == "routing"
             || id == "voiceMode" || id.endsWith ("_detune") || id.endsWith ("_drift"))
             tree.removeChild (i, nullptr);
     }
@@ -697,6 +777,8 @@ void stateAndMono()
     juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), legacy);
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
     auto value = [&] (const char* id) { return p.state.getRawParameterValue (id)->load(); };
+    check (value ("crosstalkAmount") == .25f && value ("chassisResonance") == .35f
+           && value ("voice1Distortion") == 0 && value ("voice2Distortion") == 0, "Legacy effect defaults");
     check (value ("v1_cutoff") == 730 && value ("routing") == 0 && value ("dco_level") == 0
            && value ("lfo3_target") == 0 && value ("voiceMode") == 0 && value ("v2_detune") == 12, "Legacy state migration");
     p.reset();
@@ -705,6 +787,8 @@ void stateAndMono()
     for (int i = 0; i < 512; ++i)
         check (stereo.getSample (0, i) == stereo.getSample (1, i), "Legacy mixed routing");
     p.setStateInformation (saved.getData(), int (saved.getSize()));
+    check (value ("crosstalkAmount") == .625f && value ("chassisResonance") == 1
+           && value ("voice1Distortion") == .875f && value ("voice2Distortion") == .125f, "Effect recall");
     check (value ("lfo3_target") == 13 && value ("lfo3_amount") == -67
            && value ("dco_noise") == 38 && value ("routing") == 1
            && value ("voiceMode") == 1 && value ("v2_detune") == 35, "Digital and unison state recall");
@@ -777,6 +861,7 @@ int main (int argc, char** argv)
     {
         profiles();
         couplingAndStrobe();
+        mechanicalEffects();
         modulation();
         mechanics();
         pickup();

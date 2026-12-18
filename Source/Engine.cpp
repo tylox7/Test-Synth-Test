@@ -232,11 +232,11 @@ Pickup Motor::generate (float target, const Bank& p, float rate)
     return { raw, coil };
 }
 
-float coupledInput (const Pickups& bank, int slot, float driftPercent)
+float coupledInput (const Pickups& bank, int slot, float crosstalkAmount)
 {
     const float left = slot > 0 ? bank[slot - 1].coil : 0;
     const float right = slot < 3 ? bank[slot + 1].coil : 0;
-    return bank[slot].selected + .0002f * driftPercent * (left + right);
+    return bank[slot].selected + .08f * crosstalkAmount * (left + right);
 }
 
 float Motor::filterPickup (float raw, const Bank& p, float gain, float rate)
@@ -254,6 +254,50 @@ void Chassis::prepare (float rate)
 float Chassis::tick (int bank, float excitation)
 {
     return bands[bank].process (excitation, g, 1.f / 3.5f, 1);
+}
+
+float Chassis::limit (float resonance, float amount)
+{
+    // Match the original small-signal level at 35%, then soften stacked impulses.
+    constexpr float ceiling = .45f;
+    return ceiling * std::tanh (resonance * amount * (.18f / (.35f * ceiling)));
+}
+
+void AnalogDistortion::prepare (float rate)
+{
+    const float g = std::tan (pi * std::min (6500.f / rate, .45f));
+    toneCoeff = g / (1 + g);
+    powerCoeff = -std::expm1 (-1.f / (.045f * rate));
+    reset();
+}
+
+void AnalogDistortion::reset()
+{
+    tone = dryPower = wetPower = 0;
+}
+
+float AnalogDistortion::process (float input, float amount)
+{
+    if (amount == 0)
+    {
+        reset();
+        return input;
+    }
+    const float drive = 1 + 5 * amount;
+    const float bias = .22f * amount;
+    const float clipped = std::tanh (input * drive + bias) - std::tanh (bias);
+
+    // Compare mean-square levels before the treble roll-off. Limit make-up
+    // gain so tails and unusually hot chords cannot cause runaway boosts.
+    dryPower += powerCoeff * (input * input - dryPower);
+    wetPower += powerCoeff * (clipped * clipped - wetPower);
+    const float trim = std::sqrt (std::clamp (dryPower / (wetPower + 1.e-12f), .02f, 4.f));
+
+    // One TPT low-pass pole at 6.5 kHz on the wet signal only.
+    const float step = toneCoeff * (clipped - tone);
+    const float filtered = tone + step;
+    tone = filtered + step;
+    return input + amount * (trim * filtered - input);
 }
 
 void VoicePath::start()
@@ -325,6 +369,7 @@ void Engine::prepare (float sampleRate, const Patch& p)
     current = goal = p;
     smoothing = coefficient (15, rate);
     chassis.prepare (rate);
+    for (auto& stage : saturation) stage.prepare (rate);
     motorMix = {};
     dcRate = -std::expm1 (-2 * pi * 6 / rate);
     dc = {};
@@ -511,7 +556,12 @@ void Engine::allOff (int channel, bool immediate)
             s.dco.seed = noiseSeed;
             s.gated = s.held = false;
         }
-    if (immediate) { dc = {}; chassis.bands = {}; }
+    if (immediate)
+    {
+        dc = {};
+        chassis.bands = {};
+        for (auto& stage : saturation) stage.reset();
+    }
     if (current.unison && ! slots[0].gated) restoreKeys();
 }
 
@@ -547,6 +597,15 @@ void Engine::modulate (std::array<Bank, 3>& banks, float& cross)
 Stereo Engine::next()
 {
     auto smooth = [this] (float& x, float y) { x += smoothing * (y - x); };
+    // Snap the end of each ramp to ensure a true bypass at zero.
+    auto smoothAmount = [&] (float& value, float target)
+    {
+        smooth (value, target);
+        if (std::abs (value - target) < .00001f) value = target;
+    };
+    smoothAmount (current.crosstalkAmount, goal.crosstalkAmount);
+    smoothAmount (current.chassisResonance, goal.chassisResonance);
+    for (int i = 0; i < 2; ++i) smoothAmount (current.distortion[i], goal.distortion[i]);
     smooth (current.cross, goal.cross);
     smooth (current.master, goal.master);
     smooth (current.split, goal.split);
@@ -595,7 +654,7 @@ Stereo Engine::next()
         for (int n = 0; n < 4; ++n)
         {
             auto& s = slots[n];
-            const float input = coupledInput (pickups, n, p[driftAmount]);
+            const float input = coupledInput (pickups, n, current.crosstalkAmount);
             float value = s.motors[i].filterPickup (input, p, push, rate);
             if (i == 0) modulator[n] = std::tanh (value);
             else value *= 1 + cross * .01f * modulator[n];
@@ -603,8 +662,9 @@ Stereo Engine::next()
         }
         // Normalise the per-sample RPM delta to real time and limit stacked attacks.
         const float body = chassis.tick (i, std::tanh (torque * rate / 4000000.f));
-        motorMix[i] = sum[i] * p[level] * .01f;
-        sum[i] = motorMix[i] + .18f * body * p[level] * .01f;
+        // One post-filter saturator per motor bank, before Level and the chassis return.
+        motorMix[i] = saturation[i].process (sum[i], current.distortion[i]) * p[level] * .01f;
+        sum[i] = motorMix[i] + Chassis::limit (body, current.chassisResonance) * p[level] * .01f;
     }
 
     const float gain = .28f * std::exp2 (current.master / 6.0206f);

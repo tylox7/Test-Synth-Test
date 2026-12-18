@@ -46,6 +46,13 @@ inline constexpr std::array<Spec, count> specs {{
 inline constexpr Spec crossSpec { "cross", "Cross-Mod", "%", 0, 100, 50, 0 };
 inline constexpr Spec masterSpec { "master", "Master", "dB", -60, 6, -12, -6 };
 
+inline constexpr Spec crosstalkSpec { "crosstalkAmount", "Crosstalk", "%", 0, 1, .5f, .25f };
+inline constexpr Spec chassisSpec { "chassisResonance", "Chassis Resonance", "%", 0, 1, .5f, .35f };
+inline constexpr Spec distortionSpecs[] {
+    { "voice1Distortion", "Voice 1 Distortion", "%", 0, 1, .5f, 0 },
+    { "voice2Distortion", "Voice 2 Distortion", "%", 0, 1, .5f, 0 }
+};
+
 constexpr int digital = 2;
 constexpr bool usesParameter (int layer, int index)
 {
@@ -82,6 +89,8 @@ struct Patch
     bool unison = false;
     float split = 1;
     float cross = crossSpec.initial, master = masterSpec.initial;
+    float crosstalkAmount = crosstalkSpec.initial, chassisResonance = chassisSpec.initial;
+    std::array<float, 2> distortion { distortionSpecs[0].initial, distortionSpecs[1].initial };
 };
 
 struct Envelope
@@ -132,7 +141,7 @@ struct Pickup
     float selected = 0, coil = 0;
 };
 using Pickups = std::array<Pickup, 4>;
-float coupledInput (const Pickups&, int slot, float driftPercent);
+float coupledInput (const Pickups&, int slot, float crosstalkAmount);
 
 struct Chassis
 {
@@ -140,6 +149,18 @@ struct Chassis
     float g = 0;
     void prepare (float rate);
     float tick (int bank, float excitation);
+    static float limit (float resonance, float amount);
+};
+
+struct AnalogDistortion
+{
+    void prepare (float rate);
+    void reset();
+    float process (float input, float amount);
+
+private:
+    float toneCoeff = 0, powerCoeff = 0;
+    float tone = 0, dryPower = 0, wetPower = 0;
 };
 
 struct Motor : VoicePath
@@ -232,6 +253,7 @@ private:
     std::array<float, sizeof (targets) / sizeof (Target)> offsets {};
     Stereo dc;
     Chassis chassis;
+    std::array<AnalogDistortion, 2> saturation;
     std::array<float, 2> motorMix {};
     float rate = 48000, smoothing = 0, modSmoothing = 0, dcRate = 0;
     void modulate (std::array<Bank, 3>&, float& cross);

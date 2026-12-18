@@ -17,6 +17,7 @@ juce::String lfoID (int index, int parameter)
 juce::String displayValue (const Spec& spec, float v)
 {
     const juce::String unit (spec.unit);
+    if (unit == "%" && spec.high == 1) return juce::String (v * 100, 1) + "%";
     if (unit == "Hz" && spec.low < 1) return juce::String (v, 2) + " Hz";
     if (unit == "Hz" && v >= 1000) return juce::String (v * .001f, 2) + " kHz";
     if (unit == "ms" && v >= 1000) return juce::String (v * .001f, 2) + " s";
@@ -30,14 +31,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
     auto add = [&] (juce::String id, juce::String name, Spec spec, float initial)
     {
         const juce::String unit (spec.unit);
-        const float interval = unit == "st" || unit == "oct" || (unit == "Hz" && spec.low < 1) ? .01f : unit == "dB" ? .1f : 1.f;
+        const bool fraction = unit == "%" && spec.high == 1;
+        const bool fine = unit == "st" || unit == "oct" || (unit == "Hz" && spec.low < 1);
+        const float interval = fraction ? 0.f : fine ? .01f : unit == "dB" ? .1f : 1.f;
         juce::NormalisableRange<float> range (spec.low, spec.high, interval);
         range.setSkewForCentre (spec.centre);
         auto attr = juce::AudioParameterFloatAttributes()
             .withStringFromValueFunction ([spec] (float v, int) { return displayValue (spec, v); })
-            .withValueFromStringFunction ([unit] (const juce::String& input)
+            .withValueFromStringFunction ([unit, fraction] (const juce::String& input)
             {
                 auto s = input.trim().toLowerCase();
+                if (fraction) return s.getFloatValue() * .01f;
                 const bool kilo = (unit == "Hz" && s.contains ("k"))
                                || (unit == "ms" && s.endsWith ("s") && ! s.endsWith ("ms"));
                 return s.getFloatValue() * (kilo ? 1000.f : 1.f);
@@ -94,6 +98,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
         for (auto j : { detune, driftAmount })
             add (paramID (i, j), juce::String (i == 0 ? "V1 " : "V2 ") + specs[j].name,
                  specs[j], patch.banks[i][j]);
+    for (auto spec : { crosstalkSpec, chassisSpec, distortionSpecs[0], distortionSpecs[1] })
+        add (spec.id, spec.name, spec, spec.initial);
     return result;
 }
 
@@ -113,6 +119,10 @@ Processor::Processor()
     splitValue = state.getRawParameterValue ("routing");
     crossValue = state.getRawParameterValue (crossSpec.id);
     masterValue = state.getRawParameterValue (masterSpec.id);
+    crosstalkValue = state.getRawParameterValue (crosstalkSpec.id);
+    chassisValue = state.getRawParameterValue (chassisSpec.id);
+    for (int i = 0; i < 2; ++i)
+        distortionValues[i] = state.getRawParameterValue (distortionSpecs[i].id);
     reset();
 }
 
@@ -130,6 +140,9 @@ Patch Processor::readPatch() const
     p.split = splitValue->load();
     p.cross = crossValue->load();
     p.master = masterValue->load();
+    p.crosstalkAmount = crosstalkValue->load();
+    p.chassisResonance = chassisValue->load();
+    for (int i = 0; i < 2; ++i) p.distortion[i] = distortionValues[i]->load();
     return p;
 }
 

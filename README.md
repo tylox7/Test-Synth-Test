@@ -1,6 +1,6 @@
 # MotorSynthClone
 
-Version 1.4 adds electromagnetic bleed between adjacent motor coils, a stereo chassis resonance, three-band strobe wheels and a live oscilloscope. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
+Version 1.5 adds dedicated Crosstalk and Chassis Res controls alongside the oscilloscope, plus independent post-filter Distortion for Voice 1 and Voice 2. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
 
 ## Build on 64-bit Windows
 
@@ -22,21 +22,34 @@ The finished bundle is at `build\MotorSynthClone_artefacts\Release\VST3\MotorSyn
 3. Route MIDI to the track. Play a four-note chord. Motors 01–04 show Voice 1 and motors 05–08 show Voice 2. Each pair follows the same note.
 4. Drag knobs vertically or horizontally. Double-click a knob to restore its default. Select a waveform or filter by clicking its button. Drag the bottom-right corner to resize.
 
-The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 74 parameters. Version 1.4 preserves all 74 parameter IDs and their order. The new coil coupling and chassis resonance also apply to recalled patches, so their sound may change slightly. Sessions from before 1.2 start in Poly with Drift at 100%. Loading a version 1.0 patch selects Mixed, mutes the DCO and clears all LFO assignments.
+The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 78 parameters. Version 1.5 appends four controls after the 74 existing IDs, keeping their order intact. Older patches use the defaults below. Patches that previously used Drift to change coil bleed may sound different. Sessions from before 1.2 start in Poly with Drift at 100%. Loading a version 1.0 patch selects Mixed, mutes the DCO and clears all LFO assignments.
 
 ## Oscilloscope and strobes
 
-The oscilloscope stays visible on both editor pages. Select **Voice 1** (cyan) or **Voice 2** (magenta) to inspect the filtered motor bank after its amp envelope, cross-modulation and level, before the chassis and routing. **Master Sum** (amber) shows the average of the final left and right channels including the digital layer, chassis and master processing. Selecting a trace only affects the display. The editor opens on Master Sum.
+The oscilloscope stays visible on both editor pages. Select **Voice 1** (cyan) or **Voice 2** (magenta) to inspect the filtered motor bank after its amp envelope, cross-modulation, distortion and level, before the chassis and routing. **Master Sum** (amber) shows the average of the final left and right channels including the digital layer, chassis and master processing. Selecting a trace only affects the display. The editor opens on Master Sum.
 
 The display searches for a rising zero crossing in 2,048 recent samples, draws a 1,024-sample sweep and scales it to the signal peak. The readout shows the peak in dB relative to 1.0. The 60 Hz timer drains a lock-free JUCE FIFO. If the editor falls behind, the audio thread skips monitor data and continues rendering audio.
 
 The three bands of each strobe wheel move at 1×, 2× and 4× the displayed phase rate. Slower and faster shaft speeds sweep in opposite directions. The reference follows the note, tuning, calibration, pitch bend and Unison spread. Once the shaft speed is within 0.1% of the reference, the pattern holds still while the frequency readout continues to show flutter and disc wobble. Release the note and the rings coast against a stationary reference. For a clear view, try a 300 ms Acceleration and 1.5 s Brake in Unison.
 
-## Coil coupling and torque
+## Mechanical controls and analog distortion
 
-Each motor picks up 2% of the raw M signal from each immediate neighbor at 100% Drift. The two chains are 01–02–03–04 and 05–06–07–08. Neither wraps around or feeds the other. The bleed follows the receiving bank’s Drift setting linearly, from zero at 0% to 4% per neighbor at 200%. Optical modes still generate an inductive signal. A coasting coil can color an adjacent sounding note. Each receiving motor applies its own drive, filter and amp envelope to the combined input.
+The two amber **Mechanical** knobs stay visible on both pages. Each motor bank has a **Distortion** knob at the right of its filter row. Double-click any knob to restore its default.
 
-Positive shaft acceleration excites two band-pass resonators centered at 110 Hz with Q 3.5. The short body sound follows velocity, the motor bank levels, stereo routing and master level. Fast spin-ups excite it most strongly. Braking and pickup flutter do not excite it. To audition it, mute the DCO, shorten Acceleration, lengthen the amp attack and play short notes from rest.
+| Host parameter | ID | Default | At maximum |
+| --- | --- | --- | --- |
+| Crosstalk | `crosstalkAmount` | 25% | 8% of each neighboring coil |
+| Chassis Resonance | `chassisResonance` | 35% | Strongest soft-limited body resonance |
+| Voice 1 Distortion | `voice1Distortion` | 0% | Full cyan bank saturation |
+| Voice 2 Distortion | `voice2Distortion` | 0% | Full magenta bank saturation |
+
+The processor stores each continuous amount from 0 to 1, displays it as a percentage and smooths changes on the audio thread. In FL Studio, move the desired knob, then use **Tools → Last tweaked → Create automation clip**. The two distortion amounts are independent of the existing Drive parameters.
+
+**Crosstalk** blends the raw inductive pickup of each immediate neighbor into the receiving motor before Drive and filtering. The two chains are 01–02–03–04 and 05–06–07–08. Neither wraps around or feeds the other. The default adds 2% per neighbor. At zero there is no bleed. Drift remains independent. Optical modes still generate an inductive signal, so a coasting coil can color an adjacent sounding note.
+
+**Chassis Res** adjusts the stereo body sound excited by positive shaft acceleration. The 110 Hz band-pass resonators have Q 3.5. At 35% the small-signal gain matches version 1.4. A soft limiter rounds off peaks on stacked attacks before the chassis return joins the master mix. Set it to zero to mute the return. To audition it, mute the DCO, shorten Acceleration, lengthen the amp attack and play short notes from rest.
+
+**Distortion** adds asymmetric soft clipping to each summed motor bank after its filters and envelopes, before Level. A 6.5 kHz single-pole low-pass smooths the wet signal. Gain compensation compares input and clipped power over roughly 45 ms to keep level changes small. A 0% setting bypasses this stage entirely. The DCO, chassis return and Voice 1 cross-modulation tap remain outside the distortion stage.
 
 ## Voice mode
 
@@ -102,7 +115,7 @@ cmake --build build --config Release --target MotorTests --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The tests check motor timing at 44.1, 48 and 96 kHz, voice stealing, sustain, filter responses, all 16 oscillator/filter combinations, cross-modulation, sample-accurate MIDI, parameter recall, output channels, and rotor data. The suite also checks per-channel isolation, mono fold-down, DCO polyphony and filtering, noise and folding, LFO shapes and assignments, and migration of version 1.0 sessions. The motor tests verify profile bounds and uniqueness, deterministic motion, calibration after panic, RPM-dependent flutter, phase-locked wobble, pickup bias, duty cycle, gain trims, repeated strikes, slot stealing, pedal and mode changes, detune spread, silent braking and the painted motion of all eight wheels. Additional checks cover the coupling matrix, raw coil generation, resonator tuning and stereo isolation, strobe lock and glide, scope isolation, buffer wraparound, overflow and rendering all three traces. Pass two PNG paths to MotorTests to capture both editor pages with a test chord.
+The tests check motor timing at 44.1, 48 and 96 kHz, voice stealing, sustain, filter responses, all 16 oscillator/filter combinations, cross-modulation, sample-accurate MIDI, parameter recall, output channels, and rotor data. The suite also checks per-channel isolation, mono fold-down, DCO polyphony and filtering, noise and folding, LFO shapes and assignments, and migration of version 1.0 sessions. The motor tests verify profile bounds and uniqueness, deterministic motion, calibration after panic, RPM-dependent flutter, phase-locked wobble, pickup bias, duty cycle, gain trims, repeated strikes, slot stealing, pedal and mode changes, detune spread, silent braking and the painted motion of all eight wheels. Effect checks cover host and knob updates, state recall, old patch defaults, distortion harmonics, gain compensation, channel isolation and chassis limiting. Additional checks cover the coupling matrix, raw coil generation, resonator tuning and stereo isolation, strobe lock and glide, scope isolation, buffer wraparound, overflow and rendering all three traces. Pass two PNG paths to MotorTests to capture both editor pages with a test chord.
 
 The GitHub Actions workflow builds a native x64 VST3 with Visual Studio 2022. The optional LLVM-MinGW compatibility code is excluded on MSVC. JUCE 8.0.4 does not officially support MinGW. Test in your target DAW before relying on the plug-in in a session.
 

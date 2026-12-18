@@ -32,7 +32,8 @@ void etched (Graphics& g, Rectangle<float> r, Colour ink)
     g.strokePath (border, PathStrokeType (1));
     g.setColour (ink);
     g.fillRect (x + 11, y - 1, 76.f, 2.f);
-    for (int i = 0; i < 4; ++i)
+    const int marks = w < 300 ? 2 : 4;
+    for (int i = 0; i < marks; ++i)
         g.drawLine (x + w - 21 - 6 * i, y + h - 4, x + w - 17 - 6 * i, y + h - 10, 2);
 }
 
@@ -110,6 +111,7 @@ public:
           bool horizontal)
         : spec (description), caption (title), accent (colour), wide (horizontal)
     {
+        setComponentID (id);
         setName (processor.state.getParameter (id)->getName (60));
         setTooltip (getName() + "  /  Double-click to reset");
         setSliderStyle (RotaryHorizontalVerticalDrag);
@@ -122,7 +124,7 @@ public:
     void paint (Graphics& g) override
     {
         const bool mini = getHeight() < 45;
-        const float r = mini ? 16.f : wide ? 26.f : getWidth() < 90 ? 20.f : 27.f;
+        const float r = mini ? 16.f : wide ? 26.f : getWidth() < 90 ? 20.f : getHeight() < 96 ? 23.f : 27.f;
         const Point<float> c (mini ? 19.f : wide ? 31.f : getWidth() * .5f, getHeight() * .5f);
         const float start = -.39f * tau, end = .39f * tau;
         const float theta = jmap (float (valueToProportionOfLength (getValue())), start, end);
@@ -346,7 +348,7 @@ public:
         label (g, peak > .00001f ? String (Decibels::gainToDecibels (peak), 1) + " dB" : "-INF dB",
                { 155, 78, 119, 26 }, 14, ink, Justification::centredRight);
 
-        const Rectangle<int> bounds (298, 11, 768, 94);
+        const Rectangle<int> bounds (298, 11, getWidth() - 316, 94);
         g.setColour (dark);
         g.fillRect (bounds);
         g.setColour (ink.withAlpha (.26f));
@@ -355,7 +357,7 @@ public:
         const int centre = bounds.getCentreY();
         for (int j = 1; j < 16; ++j)
         {
-            const int x = bounds.getX() + j * 48;
+            const int x = bounds.getX() + j * bounds.getWidth() / 16;
             g.setColour (ink.withAlpha (.11f));
             g.drawVerticalLine (x, 11, 105);
             g.setColour (secondary.withAlpha (.45f));
@@ -368,14 +370,14 @@ public:
         for (int y : { centre - 23, centre, centre + 23 })
         {
             g.setColour (ink.withAlpha (y == centre ? .25f : .12f));
-            g.drawHorizontalLine (y, 298, 1066);
+            g.drawHorizontalLine (y, float (bounds.getX()), float (bounds.getRight()));
         }
         Path trace;
         const float scale = 39 / jmax (peak, .025f);
         const int stride = peak == 0 ? length - 1 : 1;
         for (int n = 0; n < length; n += stride)
         {
-            const float x = 298 + n * (767.f / (length - 1));
+            const float x = bounds.getX() + n * float (bounds.getWidth() - 1) / (length - 1);
             const float y = centre - sample (start + n) * scale;
             if (n == 0) trace.startNewSubPath (x, y);
             else trace.lineTo (x, y);
@@ -446,7 +448,17 @@ public:
         addAndMakeVisible (motors);
         addAndMakeVisible (modulation);
         addAndMakeVisible (scope);
-        scope.setBounds (18, 85, 1084, 116);
+        scope.setBounds (18, 85, 844, 116);
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto& spec = i == 0 ? crosstalkSpec : chassisSpec;
+            auto* knob = new Dial (p, spec.id, spec, i == 0 ? "CROSSTALK" : "CHASSIS RES", amber, false);
+            controls.add (knob);
+            knob->setTooltip (i == 0 ? "Coil bleed per adjacent motor, up to 8% at maximum."
+                                     : "Level of the 110 Hz chassis resonance on acceleration.");
+            knob->setBounds (877 + i * 110, 107, 110, 88);
+            addAndMakeVisible (knob);
+        }
         motors.setBounds (299, 36, 80, 34);
         modulation.setBounds (380, 36, 97, 33);
         motors.onClick = [this] { showDigital (false); };
@@ -484,10 +496,20 @@ public:
                                           param == detune ? "DETUNE" : "DRIFT", colour, false);
                     controls.add (bar);
                     bar->setTooltip (param == detune ? "Unison spread in cents above and below pitch"
-                                                     : "Scales drift, disc wobble, flutter and coil bleed. Fixed trims remain at 0%.");
+                                                     : "Scales drift, disc wobble and flutter. Fixed trims remain at 0%.");
                     bar->setBounds (x + (param == detune ? 137 : 290), 96, 128, 40);
                     page.addAndMakeVisible (bar);
                 }
+            const int filterWidth = layer == digital ? 126 : 101;
+            if (layer != digital)
+            {
+                const auto& spec = distortionSpecs[layer];
+                auto* knob = new Dial (p, spec.id, spec, "DISTORTION", colour, false);
+                controls.add (knob);
+                knob->setBounds (x + 4 * filterWidth, 472, 100, 98);
+                knob->setTooltip ("Post-filter saturation with automatic gain compensation.");
+                page.addAndMakeVisible (knob);
+            }
             for (auto type : { wave, mode })
             {
                 auto* selector = controls.add (new Choice (p, layer, type, colour));
@@ -506,7 +528,7 @@ public:
                 };
                 const int index = layer == digital && j < 2 ? noise + j : accel + j;
                 dial (index, x + 126 * j, 314, 126, 98, specs[index].name);
-                dial (drive + j, x + 126 * j, 472, 126, 98, j == 3 ? "Env depth" : specs[drive + j].name);
+                dial (drive + j, x + filterWidth * j, 472, filterWidth, 98, j == 3 ? "Env depth" : specs[drive + j].name);
                 for (int env = 0; env < 2; ++env)
                     dial (filterA + env * 4 + j, x + env * 264 + j * 60, 623, 60, 88,
                           String::charToString ("ADSR"[j]));
@@ -563,6 +585,8 @@ public:
         label (g, "ENGINE", { 300, 13, 160, 20 }, 12, secondary, Justification::centredLeft, true);
         label (g, "VOICE MODE", { 494, 13, 140, 20 }, 12, secondary, Justification::centredLeft, true);
         label (g, "MOTOR OUT", { 654, 13, 110, 20 }, 12, secondary, Justification::centredLeft, true);
+        etched (g, { 874, 87, 226, 112 }, amber);
+        label (g, "MECHANICAL", { 874, 89, 226, 18 }, 13, amber, Justification::centred, true);
         g.setOrigin (0, scopeHeight);
         const bool dco = digitalPage.isVisible();
         if (dco) paintLfos (g);
