@@ -20,7 +20,7 @@ class FuzzFace
         constexpr double vt = .02585, is = 2.e-8, supply = 9;
         constexpr double feedback = 1. / 100000, g1 = 1. / 33000, g2 = 1. / 8200;
         constexpr double bf1 = 1. / 75, bf2 = 1. / 115, br = 1. / 2;
-        auto junction = [] (double volts)
+        auto junction = [=] (double volts)
         {
             return is * std::exp (std::clamp (volts / vt, -40., 25.));
         };
