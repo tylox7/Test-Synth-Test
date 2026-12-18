@@ -1,4 +1,5 @@
 #pragma once
+#include "FuzzFace.h"
 #include <array>
 #include <cstdint>
 
@@ -89,8 +90,10 @@ inline constexpr Target targets[] {
     { "DCO pitch", digital, tune, 2 }, { "DCO level", digital, level, 100 },
     { "DCO cutoff", digital, cutoff, 4 }, { "DCO resonance", digital, resonance, 75 },
     { "DCO drive", digital, drive, 18 }, { "DCO noise", digital, noise, 100 },
-    { "DCO fold", digital, fold, 100 }, { "Cross-Mod", -1, count, 100 }
+    { "DCO fold", digital, fold, 100 }, { "Cross-Mod", -1, count, 100 },
+    { "MOTOR PAN", -1, count, 1 }, { "STEREO WIDTH", -1, count, 1 }
 };
+constexpr int panTarget = 19, widthTarget = 20;
 using LfoSettings = std::array<float, lfoCount>;
 using Bank = std::array<float, count>;
 struct Patch
@@ -99,6 +102,7 @@ struct Patch
     std::array<Bank, 3> banks {};
     std::array<LfoSettings, 3> lfos {{{ 0, .5f, 0, 0 }, { 1, 2, 0, 0 }, { 0, 5, 0, 0 }}};
     bool unison = false;
+    std::array<bool, 2> fuzz {};
     float split = 0, motorStereoWidth = widthSpec.initial;
     std::array<float, 8> motorPan {};
     float cross = crossSpec.initial, master = masterSpec.initial;
@@ -218,9 +222,18 @@ struct Dco : VoicePath
 struct Lfo
 {
     double phase = 0;
-    float held = 0, output = 0;
+    float held = 0, previousHeld = 0, output = 0;
+    float sample (int waveform, float delay) const;
     uint32_t seed = 1;
     float tick (const LfoSettings&, float rate);
+};
+
+struct FuzzBus
+{
+    FuzzFace left, right;
+    float dryPower = 0, wetPower = 0, coeff = 0, blend = 0;
+    void prepare (float rate, bool enabled);
+    Stereo process (Stereo dry, Stereo tube, float amount, bool enabled, float smoothing);
 };
 
 class Engine
@@ -234,6 +247,7 @@ public:
     void bend (int channel, int wheel);
     void allOff (int channel, bool immediate);
     Stereo next();
+    float pan (int motor) const { return positions[motor]; }
     float bankSignal (int bank) const { return motorMix[bank]; }
     float dcoEnvelope (int slot) const { return slots[slot].dco.ampEnv.value; }
     float dcoHz (int slot) const { return slots[slot].dco.hz; }
@@ -272,6 +286,8 @@ private:
     Patch current, goal;
     std::array<Lfo, 3> lfos {};
     std::array<float, sizeof (targets) / sizeof (Target)> offsets {};
+    std::array<float, 8> orbit {}, positions {};
+    std::array<FuzzBus, 2> fuzzBuses {};
     Stereo dc;
     std::array<Chassis, 2> chassis;
     std::array<AnalogDistortion, 2> saturation;

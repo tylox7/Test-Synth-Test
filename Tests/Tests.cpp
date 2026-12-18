@@ -385,6 +385,120 @@ void sound()
     check (difference > 20, "Voice 1 pre-fader AM");
 }
 
+void circuitsAndMotion()
+{
+    for (int rate : { 44100, 48000, 96000 })
+    {
+        // Reference values from ngspice 44.2 running Tests/FuzzFace.cir.
+        FuzzFace fuzz;
+        fuzz.prepare (rate);
+        check (std::abs (fuzz.collector() - 4.375698) < .001, "Germanium DC bias");
+        double avg = 0, rms = 0;
+        for (int n = 0; n < rate / 10; ++n)
+        {
+            fuzz.process (.2f * float (std::sin (n * 220. * 6.283185307179586 / rate)), .75f);
+            if (n < rate / 20) continue;
+            avg += fuzz.collector();
+            rms += fuzz.collector() * fuzz.collector();
+        }
+        check (std::abs (avg * 20 / rate - 4.592557) < .002
+               && std::abs (std::sqrt (rms * 20 / rate) - 6.01885) < .002, "SPICE transient bias and RMS");
+        for (int n = 0; n < rate; ++n)
+        {
+            float v = fuzz.process (n < rate / 4 ? (n % 16 < 8 ? 3.f : -3.f) : 0, 1);
+            check (std::isfinite (v) && std::abs (v) < 3, "Fuzz overload");
+        }
+        check (std::abs (fuzz.collector() - 4.375698) < .002, "Bias recovery");
+        fuzz.reset();
+        uint32_t random = 23;
+        for (int n = 0; n < 60000; ++n)
+        {
+            random = random * 1664525u + 1013904223u;
+            const float noise = (float (random) / 2147483648.f - 1) * 4;
+            const float v = fuzz.process (noise, n < 50000 ? 1.f : (n % 1000) / 1000.f);
+            check (std::isfinite (v) && std::abs (v) < 3, "Wideband fuzz overload");
+        }
+        fuzz.reset();
+        check (std::abs (fuzz.process (0, .8f)) < 1.e-6f, "Fuzz cold start");
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        Engine e;
+        Patch p;
+        p.motorPan.fill (0);
+        p.motorStereoWidth = 1;
+        p.lfos[i] = { 0, 1, 75, panTarget };
+        e.prepare (48000, p);
+        advance (e, 12000);
+        for (int j = 0; j < 8; ++j)
+            check (std::abs (e.pan (j) - .75f * std::cos (j * .78539816f)) < .02f, "Phase offsets");
+        p.motorPan.fill (1);
+        p.motorStereoWidth = .5f;
+        p.lfos[i] = { 3, 1, -50, widthTarget };
+        e.setPatch (p);
+        advance (e, 6000);
+        check (std::abs (e.pan (0)) < .001f && std::abs (e.pan (5)) < .001f, "Modulated mono");
+        advance (e, 12000);
+        check (e.pan (0) > .999f && e.pan (5) > .999f, "Modulated full width");
+    }
+}
+
+void patternTiming()
+{
+    struct Log
+    {
+        int sample = 0, attacks = 0, releases = 0;
+        int notes[64] {}, on[64] {}, off[64] {};
+        void noteOn (int, int pitch, float) { notes[attacks] = pitch; on[attacks++] = sample; }
+        void noteOff (int, int) { off[releases++] = sample; }
+        void pedal (int, bool) {}
+        void allOff (int, bool) {}
+    };
+    Pattern p;
+    p.enabled = true;
+    p.gate = .5f;
+    p.mode = 4;
+    p.steps[0].repeats = 4;
+    p.steps[1].active = false;
+    p.steps[2].pitch = 7;
+    p.steps[2].tie = true;
+    p.steps[3].repeats = 3;
+    p.steps[4].repeats = 3;
+    Log log;
+    Sequencer seq;
+    seq.begin (log, p, 48000, {});
+    seq.note (log, 1, 60, 1);
+    for (; log.sample < 30000; ++log.sample) seq.tick (log);
+    check (log.attacks == 8 && log.releases == 8, "Rests, ties and ratchets");
+    for (int i = 0; i < 4; ++i)
+        check (log.on[i] == i * 1500 && log.off[i] == i * 1500 + 750, "Ratchet timing");
+    check (log.on[4] == 12000 && log.notes[4] == 67 && log.off[4] == 21000, "Tied pitch and duration");
+    check (log.on[7] == 28000 && log.off[7] == 29000, "Tripled hit timing");
+    for (int modeIndex = 0; modeIndex < 4; ++modeIndex)
+    {
+        seq = {};
+        log = {};
+        p = {};
+        p.enabled = true;
+        p.gate = 1;
+        p.division = 11;
+        p.octaves = 2;
+        p.mode = modeIndex;
+        seq.begin (log, p, 48000, { 60, 0, true, true });
+        seq.note (log, 1, 64, 1);
+        seq.note (log, 1, 60, 1);
+        for (; log.sample < 24000; ++log.sample) seq.tick (log);
+        check (log.attacks == 6 && log.on[5] == 20000 && log.releases == 5, "Host tempo and triplet grid");
+        const int order[][6] { {60,64,72,76,60,64}, {76,72,64,60,76,72}, {60,64,72,76,72,64} };
+        for (int i = 0; i < 6; ++i)
+            check (modeIndex == 3 ? log.notes[i] >= 60 && log.notes[i] <= 76
+                                  : log.notes[i] == order[modeIndex][i], "Arp order");
+        seq.begin (log, p, 48000, {});
+        seq.tick (log);
+        check (log.releases == 6 && seq.currentStep() == -1, "Stop releases clocked notes");
+    }
+}
+
 void motorStereo()
 {
     Patch patch;
@@ -545,6 +659,75 @@ void set (Processor& p, const juce::String& id, float value)
     parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
 }
 
+void hostClock()
+{
+    struct Clock final : juce::AudioPlayHead
+    {
+        PositionInfo position;
+        juce::Optional<PositionInfo> getPosition() const override { return position; }
+    } clock;
+    Processor p;
+    set (p, "arpOn", 1);
+    set (p, "arpTempo", 60);
+    set (p, "arpRate", 7); // dotted sixteenth at 150 BPM = 7200 samples
+    set (p, "seq1Ratchet", 2);
+    set (p, "voice1DistType", 1);
+    set (p, "voice1Distortion", .72f);
+    p.prepareToPlay (48000, 256);
+    clock.position.setIsPlaying (true);
+    clock.position.setBpm (150);
+    p.setPlayHead (&clock);
+    juce::MidiBuffer midi;
+    midi.addEvent (juce::MidiMessage::noteOn (1, 60, .8f), 0);
+    midi.addEvent (juce::MidiMessage::noteOn (1, 67, .8f), 0);
+    int now = 0;
+    auto run = [&] (int samples)
+    {
+        while (samples > 0)
+        {
+            const int block = std::min (samples, 217);
+            juce::AudioBuffer<float> audio (2, block);
+            clock.position.setPpqPosition (now / 19200.);
+            p.processBlock (audio, midi);
+            check (audio.getMagnitude (0, block) <= 1, "Clocked fuzz output");
+            now += block;
+            samples -= block;
+        }
+    };
+    for (int i = 0; i < 4; ++i)
+    {
+        check (p.motorHz (i) == 0, "Early arp attack");
+        run (100);
+        check (p.motorHz (i) > 0 && p.motorHz (i + 4) > 0 && p.hostTempo() == 150
+               && p.currentStep() == (i == 3 ? 1 : 0), "Dotted host sync or round robin");
+        run (2300);
+    }
+    now = 0;
+    run (32);
+    check (p.currentStep() == 0, "Loop seek");
+    midi.addEvent (juce::MidiMessage::controllerEvent (1, 64, 127), 0);
+    midi.addEvent (juce::MidiMessage::noteOff (1, 60), 1);
+    midi.addEvent (juce::MidiMessage::noteOff (1, 67), 2);
+    run (8000);
+    check (p.currentStep() == 1, "Arp sustain");
+    midi.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 0);
+    run (10);
+    check (p.currentStep() == -1, "Arp pedal release");
+    p.setPlayHead (nullptr);
+    set (p, "arpRate", 6);
+    midi.addEvent (juce::MidiMessage::noteOn (1, 60, 1.f), 47);
+    run (12047);
+    check (p.currentStep() == 0 && p.hostTempo() == 0, "Fallback clock and sample offset");
+    run (1);
+    check (p.currentStep() == 1, "Fallback tempo");
+    set (p, "arpOn", 0);
+    run (1024);
+    check (p.currentStep() == -1, "Live mode change");
+    midi.addEvent (juce::MidiMessage::allSoundOff (1), 0);
+    run (64);
+    for (int i = 0; i < 8; ++i) check (p.motorHz (i) == 0, "Panic after live switch");
+}
+
 void allocation()
 {
     Patch p;
@@ -671,6 +854,25 @@ void rotorEditor()
     check (panel != nullptr, "Voice mode panel");
     auto* timer = dynamic_cast<juce::Timer*> (panel);
     check (timer != nullptr && timer->getTimerInterval() == 1000 / 60, "60 Hz rotor timer");
+    auto press = [&] (juce::Component* parent, const char* id)
+    {
+        auto* b = dynamic_cast<juce::Button*> (parent->findChildWithID (id));
+        auto* param = p.state.getParameter (id);
+        check (b && param && param->isAutomatable(), "Performance control binding");
+        const float old = param->getValue();
+        b->onClick();
+        check (param->getValue() != old, "Performance switch gesture");
+        b->onClick();
+    };
+    press (panel, "arpOn");
+    press (panel, "seq2Active");
+    press (panel, "seq7Tie");
+    press (panel->findChildWithID ("motorBank"), "voice2DistType");
+    auto* pitch = panel->findChildWithID ("seq4Pitch");
+    check (pitch && ! pitch->isVisible(), "Hidden sequence pitches in arp mode");
+    set (p, "arpMode", 4);
+    check (pitch->isVisible(), "Sequencer pitch controls");
+    set (p, "arpMode", 0);
     int position = 74;
     for (auto spec : { crosstalkSpec, chassisSpec, distortionSpecs[0], distortionSpecs[1] })
     {
@@ -808,7 +1010,7 @@ void scopeFifo()
 void stateAndMono()
 {
     Processor p, mono;
-    check (p.getParameters().size() == 87, "Host parameter count");
+    check (p.getParameters().size() == 127, "Host parameter count");
     juce::AudioBuffer<float> stereo (2, 512), single (1, 512);
     juce::MidiBuffer events;
     auto buses = mono.getBusesLayout();
@@ -835,6 +1037,13 @@ void stateAndMono()
     set (p, "voice1Distortion", .875f);
     set (p, "voice2Distortion", .125f);
     set (p, "lfo3_target", 13);
+    set (p, "lfo1_target", panTarget);
+    set (p, "lfo2_target", widthTarget);
+    set (p, "voice2DistType", 1);
+    set (p, "arpOn", 1);
+    set (p, "seq8Ratchet", 3);
+    set (p, "seq5Tie", 1);
+    set (p, "seq1Pitch", 21);
     set (p, "lfo3_amount", -67);
     set (p, "dco_noise", 38);
     set (p, "v1_cutoff", 730);
@@ -843,8 +1052,12 @@ void stateAndMono()
     auto xml = juce::AudioProcessor::getXmlFromBinary (saved.getData(), int (saved.getSize()));
     auto tree = juce::ValueTree::fromXml (*xml);
     for (int i = tree.getNumChildren(); --i >= 0;)
-        if (tree.getChild (i).getProperty ("id").toString().startsWith ("motor"))
+    {
+        const auto id = tree.getChild (i).getProperty ("id").toString();
+        if (id.startsWith ("motor") || id.startsWith ("seq") || id.startsWith ("arp") || id.endsWith ("DistType"))
             tree.removeChild (i, nullptr);
+    }
+    check (tree.getNumChildren() == 78, "1.5 state shape");
     juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), legacy);
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
     check (p.state.getRawParameterValue ("motorStereoWidth")->load() == 1
@@ -862,6 +1075,8 @@ void stateAndMono()
     juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), legacy);
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
     auto value = [&] (const char* id) { return p.state.getRawParameterValue (id)->load(); };
+    check (value ("arpOn") == 0 && value ("voice2DistType") == 0 && value ("seq8Ratchet") == 0,
+           "Legacy bypass settings");
     check (value ("crosstalkAmount") == .25f && value ("chassisResonance") == .35f
            && value ("voice1Distortion") == 0 && value ("voice2Distortion") == 0, "Legacy effect defaults");
     check (value ("motorStereoWidth") == 0 && value ("v1_cutoff") == 730 && value ("routing") == 0 && value ("dco_level") == 0
@@ -876,6 +1091,9 @@ void stateAndMono()
            && value ("voice1Distortion") == .875f && value ("voice2Distortion") == .125f, "Effect recall");
     check (value ("motorStereoWidth") == .5f && value ("motor1Pan") == -.25f && value ("motor8Pan") == .75f,
            "Stereo recall");
+    check (value ("lfo1_target") == panTarget && value ("lfo2_target") == widthTarget
+           && value ("arpOn") == 1 && value ("voice2DistType") == 1 && value ("seq8Ratchet") == 3
+           && value ("seq5Tie") == 1 && value ("seq1Pitch") == 21, "Pattern, circuits and motion recall");
     check (value ("lfo3_target") == 13 && value ("lfo3_amount") == -67
            && value ("dco_noise") == 38 && value ("routing") == 1
            && value ("voiceMode") == 1 && value ("v2_detune") == 35, "Digital and unison state recall");
@@ -953,8 +1171,11 @@ int main (int argc, char** argv)
         mechanics();
         pickup();
         sound();
+        circuitsAndMotion();
+        patternTiming();
         motorStereo();
         routingAndDigital();
+        hostClock();
         allocation();
         rotorEditor();
         scopeFifo();

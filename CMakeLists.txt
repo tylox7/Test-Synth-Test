@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MotorSynthClone VERSION 1.6.0 LANGUAGES C CXX)
+project(MotorSynthClone VERSION 1.7.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "MotorSynthClone requires a 64-bit toolchain. For Visual Studio use -A x64.")
@@ -37,7 +37,7 @@ juce_add_plugin(MotorSynthClone
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
 target_sources(MotorSynthClone PRIVATE
-    Source/Engine.h Source/Engine.cpp
+    Source/Engine.h Source/Engine.cpp Source/FuzzFace.h Source/Sequencer.h
     Source/Processor.h Source/Processor.cpp
     Source/Editor.h Source/Editor.cpp)
 target_compile_features(MotorSynthClone PUBLIC cxx_std_17)

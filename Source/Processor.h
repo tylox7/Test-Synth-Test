@@ -1,12 +1,17 @@
 #pragma once
 #include <type_traits>
 #include "Engine.h"
+#include "Sequencer.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 
 namespace motor
 {
 juce::String paramID (int layer, int parameter);
 juce::String lfoID (int index, int parameter);
+inline constexpr Spec gateSpec { "arpGate", "Arp Gate", "%", 10, 100, 55, 70 };
+inline constexpr Spec tempoSpec { "arpTempo", "Internal Tempo", "BPM", 30, 300, 120, 120 };
+inline constexpr const char* circuitID[] { "voice1DistType", "voice2DistType" };
+inline juce::String stepID (int i, const char* suffix) { return "seq" + juce::String (i + 1) + suffix; }
 juce::String displayValue (const Spec&, float);
 
 class Processor final : public juce::AudioProcessor
@@ -36,6 +41,9 @@ public:
 
     juce::AudioProcessorValueTreeState state;
     RotorState motorState (int index) const { return rotors[index].load (std::memory_order_relaxed); }
+    int currentStep() const { return stepIndex.load (std::memory_order_relaxed); }
+    float currentPan (int i) const { return positions[i].load (std::memory_order_relaxed); }
+    float hostTempo() const { return bpm.load (std::memory_order_relaxed); }
     float motorHz (int index) const { return motorState (index).hz(); }
 
     float dcoEnvelope (int index) const { return digitalAmp[index].load (std::memory_order_relaxed); }
@@ -55,6 +63,15 @@ private:
     Patch readPatch() const;
     void handle (const juce::MidiMessage&);
     Engine engine;
+    Sequencer sequencer;
+    Pattern readPattern() const;
+    struct StepValues { std::atomic<float> *active, *tie, *ratchet, *pitch; };
+    std::array<StepValues, 8> stepValues {};
+    std::array<std::atomic<float>*, 2> circuitValues {};
+    std::atomic<float> *arpOn, *arpMode, *arpRate, *arpOctaves, *arpGate, *arpTempo;
+    std::array<std::atomic<float>, 8> positions {};
+    std::atomic<int> stepIndex { -1 };
+    std::atomic<float> bpm { 0 };
     static constexpr int scopeCapacity = 16384;
     juce::AbstractFifo scopeFifo { scopeCapacity };
     std::unique_ptr<ScopeFrame[]> scopeData { new ScopeFrame[scopeCapacity] };

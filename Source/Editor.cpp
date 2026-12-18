@@ -6,7 +6,7 @@ namespace motor
 namespace
 {
 using namespace juce;
-constexpr int panelWidth = 1120, panelHeight = 864, scopeHeight = 122;
+constexpr int panelWidth = 1120, panelHeight = 1008, scopeHeight = 122;
 constexpr float tau = MathConstants<float>::twoPi;
 const Colour brass (0xffffc568), copper (0xffff995f), amber (0xffe6a145),
              white (0xffffefd0), secondary (0xffd4b994), dark (0xff151311),
@@ -155,6 +155,12 @@ public:
             processor.state, id, *this);
     }
 
+    void showPan (float position)
+    {
+        if (std::abs (position - livePan) < .002f) return;
+        livePan = position;
+        repaint();
+    }
     void paint (Graphics& g) override
     {
         const bool mini = getHeight() < 45;
@@ -197,12 +203,19 @@ public:
         g.setColour (white);
         g.drawLine ({ polar (c, radius * .19f, theta), polar (c, radius - 2, theta) }, mini ? 1.8f : 2.3f);
         disc (g, polar (c, radius - 2, theta), 1.5f, white, ink);
+        if (livePan <= 1.f)
+        {
+            const auto dot = polar (c, r - 1, end * livePan);
+            disc (g, dot, 3.4f, phosphor.withAlpha (.4f), dark);
+            disc (g, dot, 2.1f, white, phosphor);
+        }
     }
 
     void mouseEnter (const MouseEvent& e) override { Slider::mouseEnter (e); repaint(); }
     void mouseExit (const MouseEvent& e) override { Slider::mouseExit (e); repaint(); }
 
 private:
+    float livePan = 2;
     Spec spec;
     String caption;
     Colour accent;
@@ -215,6 +228,7 @@ class Menu final : public ComboBox
 public:
     Menu (Processor& p, const String& id, Colour accent)
     {
+        setComponentID (id);
         auto* parameter = p.state.getParameter (id);
         setName (parameter->getName (60));
         addItemList (parameter->getAllValueStrings(), 1);
@@ -226,6 +240,53 @@ public:
     }
 private:
     std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> attachment;
+};
+
+// A latched push-button. The playhead lamp is independent of its saved state.
+class Switch final : public Button
+{
+public:
+    Switch (Processor& p, String id, String off, String on, bool step = false)
+        : Button (p.state.getParameter (id)->getName (60)), legends { off, on }, large (step),
+          attachment (*p.state.getParameter (id), [this] (float v)
+          {
+              setToggleState (v > .5f, dontSendNotification);
+          })
+    {
+        setComponentID (id);
+        onClick = [this] { attachment.setValueAsCompleteGesture (getToggleState() ? 0.f : 1.f); };
+        attachment.sendInitialUpdate();
+    }
+    void illuminate (bool current)
+    {
+        if (lit != current) { lit = current; repaint(); }
+    }
+    void paintButton (Graphics& g, bool over, bool down) override
+    {
+        const bool on = getToggleState();
+        keyFace (g, getLocalBounds(), amber, on, over || down);
+        if (! large)
+        {
+            label (g, legends[on], getLocalBounds(), 13, on ? brass : secondary, Justification::centred, true);
+            return;
+        }
+        auto r = getLocalBounds().toFloat().reduced (5);
+        if (on)
+        {
+            const auto lamp = lit ? Colour (0xffffda7b) : Colour (0xffc48030);
+            g.setGradientFill (ColourGradient (lamp, 0, r.getY(), lit ? amber : Colour (0xff864811),
+                                               0, r.getBottom(), false));
+            g.fillRoundedRectangle (r, 4);
+        }
+        const Point<float> light { 14, getHeight() * .5f };
+        disc (g, light, 4.f, dark, secondary);
+        disc (g, light, 3.f, lit ? white : dark, lit ? phosphor : surface);
+        label (g, legends[on], getLocalBounds().translated (4, 0), 20, on ? dark : secondary);
+    }
+private:
+    String legends[2];
+    bool large, lit = false;
+    ParameterAttachment attachment;
 };
 
 class Choice final : public Component
@@ -588,7 +649,12 @@ public:
                 auto* knob = new Dial (p, spec.id, spec, "DISTORTION", colour, false);
                 controls.add (knob);
                 knob->setBounds (x + 4 * filterWidth, 472, 100, 98);
-                knob->setTooltip ("Two-stage tube drive with a 220 Hz boost and linked stereo gain compensation.");
+                knob->setTooltip ("Tube drive or the 1k emitter bypass pot. Zero bypasses the circuit.");
+                auto* circuit = new Switch (p, circuitID[layer], "TUBE", "FUZZ");
+                controls.add (circuit);
+                circuit->setBounds (x + 404, 431, 100, 34);
+                circuit->setTooltip ("Distortion type. Click to switch between Tube and Fuzz Face.");
+                page.addAndMakeVisible (circuit);
                 page.addAndMakeVisible (knob);
             }
             for (auto type : { wave, mode })
@@ -596,7 +662,7 @@ public:
                 auto* selector = controls.add (new Choice (p, layer, type, colour));
                 page.addAndMakeVisible (selector);
                 if (type == wave) selector->setBounds (x, layer == digital ? 266 : 294, 504, layer == digital ? 37 : 31);
-                else selector->setBounds (x + 132, 431, 372, 34);
+                else selector->setBounds (x + 88, 431, layer == digital ? 416 : 304, 34);
             }
             for (int j = 0; j < 4; ++j)
             {
@@ -637,6 +703,7 @@ public:
             knob->setBounds (785 + j * 171, 9, 160, 72);
             addAndMakeVisible (knob);
         }
+        buildSequencer (p);
         processor.discardScope();
         timerCallback();
         startTimerHz (60);
@@ -672,6 +739,18 @@ public:
         label (g, "MOTOR OUT", { 654, 13, 110, 20 }, 12, secondary, Justification::centredLeft, true);
         frame (g, { 764, 87, 336, 112 }, amber);
         label (g, "MASTER   /   MECHANICAL", { 764, 88, 336, 18 }, 13, white, Justification::centred, true);
+        if (g.clipRegionIntersects ({ 16, 856, 1088, 140 }))
+        {
+            frame (g, { 18, 858, 1084, 134 }, amber);
+            label (g, "ARP / SEQ", { 35, 866, 114, 26 }, 18, brass, Justification::centredLeft, true);
+            label (g, tempo > 0 ? "HOST  " + String (tempo, 1) + " BPM" : "INTERNAL CLOCK",
+                   { 221, 867, 143, 23 }, 13, tempo > 0 ? phosphor : secondary, Justification::centredRight);
+            label (g, "MODE", { 35, 896, 112, 15 }, 12, amber, Justification::centredLeft, true);
+            label (g, "RATE", { 173, 896, 90, 15 }, 12, amber, Justification::centredLeft, true);
+            label (g, "OCTAVE", { 283, 896, 82, 15 }, 12, amber, Justification::centredLeft, true);
+            g.setColour (rim);
+            g.drawVerticalLine (378, 870, 980);
+        }
         g.setOrigin (0, scopeHeight);
         const bool dco = digitalPage.isVisible();
         if (dco) paintLfos (g);
@@ -701,6 +780,55 @@ public:
     }
 
 private:
+    void buildSequencer (Processor& p)
+    {
+        auto place = [&] (Component* c, int x, int y, int w, int h)
+        {
+            controls.add (c);
+            addAndMakeVisible (c);
+            c->setBounds (x, y, w, h);
+        };
+        place (new Switch (p, "arpOn", "OFF", "ON"), 144, 865, 72, 29);
+        auto* modes = new Menu (p, "arpMode", amber);
+        place (modes, 34, 912, 130, 28);
+        place (new Menu (p, "arpRate", amber), 172, 912, 102, 28);
+        place (new Menu (p, "arpOctaves", amber), 282, 912, 82, 28);
+        place (new Dial (p, gateSpec.id, gateSpec, "GATE", brass, false), 35, 946, 128, 38);
+        auto* fallback = new Dial (p, tempoSpec.id, tempoSpec, "INTERNAL", brass, false);
+        fallback->setTooltip ("Fallback tempo when the host does not supply BPM.");
+        place (fallback, 172, 946, 171, 38);
+        for (int i = 0; i < 8; ++i)
+        {
+            const int x = 390 + 87 * i;
+            const auto number = "0" + String (i + 1);
+            switches[i] = new Switch (p, stepID (i, "Active"), number, number, true);
+            switches[i]->setTooltip ("Step " + number + "   /   Click to switch between a hit and a rest.");
+            place (switches[i], x, 869, 82, 44);
+            auto* ratchet = new Menu (p, stepID (i, "Ratchet"), brass);
+            ratchet->setTooltip ("Ratchet count within this step.");
+            place (ratchet, x + 2, 918, 78, 28);
+            auto* tie = ties[i] = new Switch (p, stepID (i, "Tie"), "TIE", "TIE");
+            tie->setTooltip ("Hold the final hit through the next active step. A rest breaks the tie.");
+            place (tie, x, 950, 82, 30);
+            pitches[i] = new Menu (p, stepID (i, "Pitch"), brass);
+            pitches[i]->setTooltip ("8-Step Seq pitch in semitones from the lowest held key.");
+            place (pitches[i], x + 2, 906, 78, 22);
+            ratchets[i] = ratchet;
+        }
+        modes->onChange = [this, modes]
+        {
+            const bool seq = modes->getSelectedItemIndex() == 4;
+            for (int i = 0; i < 8; ++i)
+            {
+                pitches[i]->setVisible (seq);
+                switches[i]->setSize (82, seq ? 35 : 44);
+                ratchets[i]->setBounds (392 + 87 * i, seq ? 930 : 918, 78, seq ? 22 : 28);
+                ties[i]->setBounds (390 + 87 * i, seq ? 954 : 950, 82, seq ? 26 : 30);
+            }
+        };
+        modes->onChange();
+    }
+
     void showDigital (bool enabled)
     {
         digitalPage.setVisible (enabled);
@@ -767,6 +895,17 @@ private:
     void timerCallback() override
     {
         scope.refresh (processor);
+        if (tempo != processor.hostTempo())
+        {
+            tempo = processor.hostTempo();
+            repaint (220, 865, 146, 26);
+        }
+        const int step = processor.currentStep();
+        for (int i = 0; i < 8; ++i)
+        {
+            switches[i]->illuminate (step == i);
+            pans[i]->showPan (processor.currentPan (i));
+        }
         if (digitalPage.isVisible())
         {
             for (int i = 0; i < 3; ++i) repaint (806, scopeHeight + 139 + 192 * i, 277, 51);
@@ -781,6 +920,9 @@ private:
     Tab motors { "MOTORS", brass }, modulation { "DCO + LFO", amber };
     Oscilloscope scope;
     std::array<Dial*, 8> pans {};
+    std::array<Switch*, 8> switches {}, ties {};
+    std::array<Menu*, 8> pitches {}, ratchets {};
+    float tempo = 0;
     Menu* routing = nullptr;
     OwnedArray<Component> controls;
     TooltipWindow tips { this, 700 };
@@ -791,9 +933,12 @@ Editor::Editor (Processor& p) : AudioProcessorEditor (p), panel (std::make_uniqu
 {
     addAndMakeVisible (*panel);
     setResizable (true, true);
-    setResizeLimits (840, 648, 1680, 1296);
+    setResizeLimits (700, 630, 1680, 1512);
     getConstrainer()->setFixedAspectRatio (double (panelWidth) / panelHeight);
-    setSize (panelWidth, panelHeight);
+    int height = panelHeight;
+    if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+        height = juce::jlimit (630, panelHeight, display->userArea.getHeight() - 110);
+    setSize (juce::roundToInt (height * double (panelWidth) / panelHeight), height);
 }
 
 Editor::~Editor() = default;

@@ -110,6 +110,31 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
     for (auto spec : panSpecs)
         add (spec.id, spec.name, spec, spec.initial);
     add (widthSpec.id, widthSpec.name, widthSpec, widthSpec.initial);
+    auto choice = [&] (juce::String id, juce::String name, juce::StringArray labels, int initial = 0)
+    {
+        result.add (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID { id, 1 }, name, labels, initial));
+    };
+    for (int i = 0; i < 2; ++i)
+        choice (circuitID[i], "V" + juce::String (i + 1) + " Dist Type", { "Tube", "Fuzz" });
+    choice ("arpOn", "Arp / Seq", { "Off", "On" });
+    choice ("arpMode", "Arp Mode", { "Up", "Down", "Up/Down", "Random", "8-Step Seq" });
+    choice ("arpRate", "Arp Rate", { "1/4", "1/4 D", "1/4 T", "1/8", "1/8 D", "1/8 T",
+                                     "1/16", "1/16 D", "1/16 T", "1/32", "1/32 D", "1/32 T" }, 6);
+    choice ("arpOctaves", "Arp Octaves", { "1", "2", "3" });
+    add (gateSpec.id, gateSpec.name, gateSpec, gateSpec.initial);
+    add (tempoSpec.id, tempoSpec.name, tempoSpec, tempoSpec.initial);
+    juce::StringArray pitches;
+    for (int j = -12; j <= 12; ++j) pitches.add (juce::String (j > 0 ? "+" : "") + juce::String (j));
+    constexpr int sequence[] { 0, 7, 12, 3, 10, 7, 5, 3 };
+    for (int i = 0; i < 8; ++i)
+    {
+        const auto prefix = "Step " + juce::String (i + 1) + " ";
+        choice (stepID (i, "Active"), prefix + "Active", { "Rest", "On" }, 1);
+        choice (stepID (i, "Tie"), prefix + "Tie", { "Off", "On" });
+        choice (stepID (i, "Ratchet"), prefix + "Ratchet", { "1x", "2x", "3x", "4x" });
+        choice (stepID (i, "Pitch"), prefix + "Semitones", pitches, 12 + sequence[i]);
+    }
     return result;
 }
 
@@ -125,6 +150,17 @@ Processor::Processor()
         for (int j = 0; j < lfoCount; ++j)
             lfoValues[i][j] = state.getRawParameterValue (lfoID (i, j));
     }
+    auto raw = [this] (const juce::String& id) { return state.getRawParameterValue (id); };
+    for (int i = 0; i < 2; ++i) circuitValues[i] = raw (circuitID[i]);
+    for (int i = 0; i < 8; ++i)
+        stepValues[i] = { raw (stepID (i, "Active")), raw (stepID (i, "Tie")),
+                          raw (stepID (i, "Ratchet")), raw (stepID (i, "Pitch")) };
+    arpOn = raw ("arpOn");
+    arpMode = raw ("arpMode");
+    arpRate = raw ("arpRate");
+    arpOctaves = raw ("arpOctaves");
+    arpGate = raw (gateSpec.id);
+    arpTempo = raw (tempoSpec.id);
     modeValue = state.getRawParameterValue ("voiceMode");
     widthValue = state.getRawParameterValue (widthSpec.id);
     for (int i = 0; i < 8; ++i) panValues[i] = state.getRawParameterValue (panSpecs[i].id);
@@ -148,6 +184,7 @@ Patch Processor::readPatch() const
         for (int j = 0; j < lfoCount; ++j)
             p.lfos[i][j] = lfoValues[i][j]->load();
     }
+    for (int i = 0; i < 2; ++i) p.fuzz[i] = circuitValues[i]->load() > .5f;
     p.unison = modeValue->load() >= .5f;
     p.motorStereoWidth = widthValue->load();
     for (int i = 0; i < 8; ++i) p.motorPan[i] = panValues[i]->load();
@@ -157,6 +194,24 @@ Patch Processor::readPatch() const
     p.crosstalkAmount = crosstalkValue->load();
     p.chassisResonance = chassisValue->load();
     for (int i = 0; i < 2; ++i) p.distortion[i] = distortionValues[i]->load();
+    return p;
+}
+
+Pattern Processor::readPattern() const
+{
+    Pattern p;
+    p.enabled = arpOn->load() > .5f;
+    p.mode = int (arpMode->load());
+    p.division = int (arpRate->load());
+    p.octaves = 1 + int (arpOctaves->load());
+    p.gate = arpGate->load() / 100.f;
+    p.tempo = arpTempo->load();
+    for (int i = 0; i < 8; ++i)
+    {
+        const auto& s = stepValues[i];
+        p.steps[i] = { s.active->load() > .5f, s.tie->load() > .5f,
+                       int (s.ratchet->load()) + 1, int (s.pitch->load()) - 12 };
+    }
     return p;
 }
 
@@ -176,6 +231,10 @@ void Processor::prepareToPlay (double sampleRate, int)
 void Processor::reset()
 {
     engine.prepare (rate, readPatch());
+    sequencer = {};
+    stepIndex.store (-1);
+    bpm.store (0);
+    for (auto& pan : positions) pan.store (0);
     for (auto& r : rotors) r.store (RotorState {});
     for (auto& s : digitalHz) s.store (0);
     for (auto& s : digitalAmp) s.store (0);
@@ -215,17 +274,31 @@ int Processor::readScope (ScopeHistory& buffer)
 void Processor::handle (const juce::MidiMessage& m)
 {
     const int channel = m.getChannel();
-    if (m.isNoteOn()) engine.noteOn (channel, m.getNoteNumber(), m.getFloatVelocity());
-    else if (m.isNoteOff()) engine.noteOff (channel, m.getNoteNumber());
+    if (m.isNoteOn()) sequencer.note (engine, channel, m.getNoteNumber(), m.getFloatVelocity());
+    else if (m.isNoteOff()) sequencer.note (engine, channel, m.getNoteNumber(), 0);
     else if (m.isPitchWheel()) engine.bend (channel, m.getPitchWheelValue());
-    else if (m.isControllerOfType (64)) engine.pedal (channel, m.getControllerValue() >= 64);
-    else if (m.isAllNotesOff() || m.isAllSoundOff()) engine.allOff (channel, m.isAllSoundOff());
+    else if (m.isControllerOfType (64)) sequencer.pedal (engine, channel, m.getControllerValue() >= 64);
+    else if (m.isAllNotesOff() || m.isAllSoundOff()) sequencer.allOff (engine, channel, m.isAllSoundOff());
 }
 
 void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
     engine.setPatch (readPatch());
+    Transport transport;
+    if (auto* playHead = getPlayHead())
+        if (auto position = playHead->getPosition())
+        {
+            transport.playing = position->getIsPlaying();
+            if (auto tempo = position->getBpm()) transport.bpm = *tempo;
+            if (auto beat = position->getPpqPosition())
+            {
+                transport.hasPosition = std::isfinite (*beat);
+                transport.ppq = *beat;
+            }
+        }
+    bpm.store (float (transport.bpm), std::memory_order_relaxed);
+    sequencer.begin (engine, readPattern(), rate, transport);
     const int size = audio.getNumSamples();
     auto* left = audio.getWritePointer (0);
     auto* right = audio.getNumChannels() == 2 ? audio.getWritePointer (1) : nullptr;
@@ -237,6 +310,7 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
     {
         while (cursor < end)
         {
+            sequencer.tick (engine);
             const auto sample = engine.next();
             left[cursor] = right != nullptr ? sample.left : sample.mono();
             if (right != nullptr) right[cursor] = sample.right;
@@ -267,6 +341,8 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
     }
     renderTo (size);
     midi.clear();
+    stepIndex.store (sequencer.currentStep(), std::memory_order_relaxed);
+    for (int i = 0; i < 8; ++i) positions[i].store (engine.pan (i), std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i)
     {
         digitalHz[i].store (engine.dcoHz (i), std::memory_order_relaxed);

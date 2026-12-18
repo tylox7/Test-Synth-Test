@@ -379,19 +379,67 @@ float Dco::tick (float frequency, const Bank& p, float gain, float rate)
     return result;
 }
 
+void FuzzBus::prepare (float rate, bool enabled)
+{
+    left.prepare (rate);
+    right.prepare (rate);
+    dryPower = wetPower = 0;
+    coeff = -std::expm1 (-1.f / (.045f * rate));
+    blend = enabled ? 1.f : 0.f;
+}
+
+Stereo FuzzBus::process (Stereo dry, Stereo tube, float amount, bool enabled, float smoothing)
+{
+    const float target = enabled ? 1.f : 0.f;
+    blend += smoothing * (target - blend);
+    if (std::abs (blend - target) < .0001f) blend = target;
+    if (blend == 0 || amount == 0)
+    {
+        if (wetPower > 0)
+        {
+            left.reset();
+            right.reset();
+            dryPower = wetPower = 0;
+        }
+        return tube;
+    }
+    const Stereo wet { left.process (dry.left, amount), right.process (dry.right, amount) };
+    auto power = [] (Stereo x) { return x.left * x.left + x.right * x.right; };
+    dryPower += coeff * (power (dry) - dryPower);
+    wetPower += coeff * (power (wet) - wetPower);
+    const float trim = std::min (2.f, std::sqrt (dryPower / (wetPower + 1.e-12f)));
+    const float mix = std::min (1.f, amount * 4);
+    auto channel = [=] (float x, float y, float z)
+    {
+        return y + blend * (x + mix * (trim * z - x) - y);
+    };
+    return { channel (dry.left, tube.left, wet.left), channel (dry.right, tube.right, wet.right) };
+}
+
+float Lfo::sample (int waveform, float delay) const
+{
+    float t = float (phase) - delay;
+    if (waveform == 4) return t < 0 ? previousHeld : held;
+    if (t < 0) t += 1;
+    switch (waveform)
+    {
+        case 1: return 1 - 4 * std::abs (t - .5f);
+        case 2: return 2 * t - 1;
+        case 3: return t < .5f ? 1.f : -1.f;
+        default: return std::sin (2 * pi * t);
+    }
+}
+
 float Lfo::tick (const LfoSettings& p, float rate)
 {
     phase += p[speedHz] / rate;
-    if (phase >= 1) { phase -= 1; held = randomBipolar (seed); }
-    const float t = float (phase);
-    switch (int (p[shape]))
+    if (phase >= 1)
     {
-        case 1: output = 1 - 4 * std::abs (t - .5f); break;
-        case 2: output = 2 * t - 1; break;
-        case 3: output = t < .5f ? 1.f : -1.f; break;
-        case 4: output = held; break;
-        default: output = std::sin (2 * pi * t); break;
+        phase -= 1;
+        previousHeld = held;
+        held = randomBipolar (seed);
     }
+    output = sample (int (p[shape]), 0);
     return output * p[amount] * .01f;
 }
 
@@ -403,6 +451,8 @@ void Engine::prepare (float sampleRate, const Patch& p)
     for (auto& body : chassis) body.prepare (rate);
     for (auto& stage : saturation) stage.prepare (rate);
     motorMix = {};
+    orbit = positions = {};
+    for (int i = 0; i < 2; ++i) fuzzBuses[i].prepare (rate, p.fuzz[i]);
     dcRate = -std::expm1 (-2 * pi * 6 / rate);
     dc = {};
     modSmoothing = coefficient (2, rate);
@@ -422,6 +472,7 @@ void Engine::prepare (float sampleRate, const Patch& p)
     {
         lfo.seed = (seed += 0x9e3779b9u);
         lfo.held = randomBipolar (lfo.seed);
+        lfo.previousHeld = -lfo.held;
     }
 }
 
@@ -593,6 +644,7 @@ void Engine::allOff (int channel, bool immediate)
         dc = {};
         for (auto& body : chassis) body.prepare (rate);
         for (auto& stage : saturation) stage.reset();
+        for (int i = 0; i < 2; ++i) fuzzBuses[i].prepare (rate, goal.fuzz[i]);
     }
     if (current.unison && ! slots[0].gated) restoreKeys();
 }
@@ -602,6 +654,7 @@ void Engine::modulate (std::array<Bank, 3>& banks, float& cross)
     // Sum sources before clamping. Smooth by destination so reassignment also
     // releases the previous destination without changing its stored base value.
     decltype (offsets) sums {};
+    decltype (orbit) panSums {};
     for (int i = 0; i < 3; ++i)
     {
         auto& p = current.lfos[i];
@@ -610,12 +663,15 @@ void Engine::modulate (std::array<Bank, 3>& banks, float& cross)
         p[shape] = target[shape];
         const auto index = std::clamp (int (target[destination]), 0, int (sums.size()) - 1);
         sums[index] += lfos[i].tick (p, rate);
+        if (index == panTarget)
+            for (int n = 0; n < 8; ++n)
+                panSums[n] += lfos[i].sample (int (p[shape]), n / 8.f) * p[amount] * .01f;
     }
     for (size_t i = 1; i < offsets.size(); ++i)
     {
         auto& value = offsets[i];
         value += modSmoothing * (sums[i] - value);
-        if (std::abs (value) < 1.e-7f) continue;
+        if (i == panTarget || i == widthTarget || std::abs (value) < 1.e-7f) continue;
         const auto& t = targets[i];
         const float delta = value * t.span;
         if (t.layer < 0) { cross = std::clamp (cross + delta, 0.f, 100.f); continue; }
@@ -623,6 +679,14 @@ void Engine::modulate (std::array<Bank, 3>& banks, float& cross)
         if (t.param == cutoff) parameter *= std::exp2 (delta);
         else parameter += delta;
         parameter = std::clamp (parameter, specs[t.param].low, specs[t.param].high);
+    }
+    const float width = std::clamp (current.motorStereoWidth + offsets[widthTarget], 0.f, 1.f);
+    for (int n = 0; n < 8; ++n)
+    {
+        orbit[n] += smoothing * (panSums[n] - orbit[n]);
+        const float pan = std::clamp (current.motorPan[n] + orbit[n], -1.f, 1.f);
+        const float split = n < 4 ? -1.f : 1.f;
+        positions[n] = width * (pan + current.split * (split - pan));
     }
 }
 
@@ -689,9 +753,7 @@ Stereo Engine::next()
             auto& m = s.motors[i];
             if (! s.gated && m.currentRPM == 0 && m.ampEnv.stage == Envelope::idle) continue;
             const double previousRPM = m.currentRPM;
-            const float pan = current.motorPan[4 * i + n];
-            const float splitPan = i == 0 ? -1.f : 1.f;
-            gains[n] = panGains (pan + current.split * (splitPan - pan), current.motorStereoWidth);
+            gains[n] = panGains (positions[4 * i + n], 1.f);
 
             // Bounded attraction toward immediate neighbours only. Weight very
             // slow shafts down so a stopping motor cannot bend a held note.
@@ -721,7 +783,8 @@ Stereo Engine::next()
             bus.left += value * s.gain * gains[n].left;
             bus.right += value * s.gain * gains[n].right;
         }
-        const auto wet = saturation[i].process (bus, current.distortion[i]);
+        const auto tube = saturation[i].process (bus, current.distortion[i]);
+        const auto wet = fuzzBuses[i].process (bus, tube, current.distortion[i], goal.fuzz[i], smoothing);
         const float volume = p[level] * .01f;
         motorMix[i] = wet.mono() * volume;
         auto body = [&] (int side, float delta)

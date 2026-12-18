@@ -1,0 +1,28 @@
+MotorSynthClone germanium pair, NPN convention, 75% fuzz
+* Compare Q2 collector before the audio output high-pass and gain trim.
+* At 26.835 C the thermal voltage is approximately 25.85 mV.
+.temp 26.835
+.options tnom=26.835 reltol=1e-6
+VCC supply 0 9
+Vin src 0 SIN(0 0.064 220)
+Rs src input 10k
+Cin input b1 2.2u
+Rfb e2 b1 100k
+Rc1 supply c1 33k
+Rc2 supply out 8.2k
+Q1 c1 b1 0 Ge1
+Q2 out c1 e2 Ge2
+.model Ge1 NPN(IS=20n BF=75 BR=2)
+.model Ge2 NPN(IS=20n BF=115 BR=2)
+Rtop e2 wiper 250
+Rbottom wiper 0 750
+Cemit wiper 0 20u
+.control
+op
+print v(b1) v(c1) v(e2) v(out)
+tran 2u 100m
+meas tran avgOut AVG v(out) from=50m to=100m
+meas tran rmsOut RMS v(out) from=50m to=100m
+quit
+.endc
+.end

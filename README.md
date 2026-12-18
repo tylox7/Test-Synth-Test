@@ -1,6 +1,6 @@
 # MotorSynthClone
 
-Version 1.6 adds individual motor pan, master stereo width, a two-stage tube drive and a dual-resonance chassis. Both editor pages use brass controls, optical checkerboard wheels and a green phosphor CRT. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
+Version 1.7 adds phase-offset motor pan and stereo width modulation, a tempo-synced arpeggiator and eight-step sequencer, and a per-bank germanium Fuzz Face circuit. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
 
 ## Build on 64-bit Windows
 
@@ -22,7 +22,20 @@ The finished bundle is at `build\MotorSynthClone_artefacts\Release\VST3\MotorSyn
 3. Route MIDI to the track. Play a four-note chord. Motors 01–04 show Voice 1 and motors 05–08 show Voice 2. Each pair follows the same note.
 4. Drag knobs vertically or horizontally. Double-click a knob to restore its default. Select a waveform or filter by clicking its button. Drag the bottom-right corner to resize.
 
-The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 87 parameters. Version 1.6 appends nine parameters after the original 78. Existing sessions retain their motor placement. The new drive, stronger coupling, equal-power pan law and body resonator can change the tone and level of older patches. Sessions from before 1.2 start in Poly with Drift at 100%. Loading a version 1.0 patch selects Stereo at zero width, mutes the DCO and clears all LFO assignments.
+The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 127 parameters. Version 1.7 appends 40 controls after the existing 87. The arpeggiator defaults to Off and both banks default to Tube. Saved patch values keep their existing LFO target indices. If the host recorded normalized LFO destination automation, check those lanes because the list now has 21 choices instead of 19. Existing sessions retain their motor placement. The new drive, stronger coupling, equal-power pan law and body resonator can change the tone and level of older patches. Sessions from before 1.2 start in Poly with Drift at 100%. Loading a version 1.0 patch selects Stereo at zero width, mutes the DCO and clears all LFO assignments.
+
+## Performance strip
+
+Click **OFF** beside **ARP / SEQ** and hold a chord. The eight numbered buttons run from left to right. The green lamp marks the current step. A dark button is a rest. The strip stays visible on both editor pages.
+
+- **Mode** selects Up, Down, Up/Down, Random or 8-Step Seq. Up/Down reverses without duplicating the end notes. Random chooses from the held notes and octaves. Use sustain to keep the chord playing after releasing the keys.
+- **Rate** spans quarters to thirty-seconds. D lengthens a step by half. T gives two-thirds of the straight duration. The instrument reads BPM from the host and uses the internal 30–300 BPM knob when BPM is unavailable. The default fallback is 120 BPM. The first strike sounds immediately. During playback the following boundaries align to the host quarter-note grid when available. A loop or seek restarts the pattern. Stopping playback releases the clocked notes.
+- **Octave** spans one to three octaves. **Gate** sets the sounding portion of each hit from 10% to 100%. The amp envelope can continue through the rest of the step.
+- **1x–4x** repeats the same note evenly within a step. Each strike goes through the motor allocator. In Poly each new strike advances to the next motor pair, retaining its spin. Unison plays the entire bank on each strike.
+- **Tie** carries the final hit into the following active step. The linked step holds the same pitch, ignoring its pitch and ratchet settings. A rest breaks the chain.
+- **8-Step Seq** reveals a semitone menu above each ratchet menu. Hold one note to transpose the pattern. Each step adds −12 to +12 semitones to the lowest held key. Octave advances after each eight-step pass. The initial pattern is 0, +7, +12, +3, +10, +7, +5, +3.
+
+For a starting pattern, use 1/8 with 65% gate, set step 3 to 2x, tie step 5 to step 6, and switch step 8 off. Try 20 ms Acceleration and 900 ms Brake for quick attacks with coasting wheels.
 
 ## Oscilloscope and strobes
 
@@ -49,7 +62,17 @@ The processor stores each continuous amount from 0 to 1, displays it as a percen
 
 **Chassis Res** adjusts the stereo body sound excited by positive shaft acceleration. Each bank has independent left and right resonators at 85 Hz (Q 4) and 165 Hz (Q 3.5). The return follows each motor's pan. For a strong thump, turn the control past 50%. A soft limiter rounds off peaks on stacked attacks before the chassis return joins the master mix. Set it to zero to mute the return. To audition it, mute the DCO, shorten Acceleration, lengthen the amp attack and play short notes from rest.
 
-**Distortion** processes the bank’s stereo sum after the filters and envelopes, before Level. A 220 Hz boost reaches +6 dB at maximum. A biased soft stage, a small squared component and a second asymmetric soft/hard clipping stage add even and odd harmonics. A 5.2 kHz pole rolls off the highs. Stereo-linked gain compensation compares input and filtered output power over roughly 45 ms. A 0% setting bypasses this stage entirely. The DCO, chassis return and Voice 1 cross-modulation tap remain outside the distortion stage.
+**Tube** is the default switch position above each Distortion knob. In Tube mode, **Distortion** processes the bank’s stereo sum after the filters and envelopes, before Level. A 220 Hz boost reaches +6 dB at maximum. A biased soft stage, a small squared component and a second asymmetric soft/hard clipping stage add even and odd harmonics. A 5.2 kHz pole rolls off the highs. Stereo-linked gain compensation compares input and filtered output power over roughly 45 ms. A 0% setting bypasses this stage entirely. The DCO, chassis return and Voice 1 cross-modulation tap remain outside the distortion stage.
+
+### Germanium Fuzz Face
+
+Click **TUBE** above either Distortion control to switch that bank to **FUZZ**. The distortion amount sets the wiper of a 1 kΩ pot. Turning it clockwise bypasses more emitter resistance through the 20 µF capacitor. Zero is dry. The first quarter blends in the circuit to ease engagement. A linked stereo level follower compensates for changes in gain. Lower the pre-filter Drive or play softly to hear cleanup and bias recovery.
+
+Each channel solves the Ebers–Moll currents of two transistors using a bounded Newton iteration at twice the audio rate. The circuit uses a 9 V supply, 33 kΩ and 8.2 kΩ collector resistors, 100 kΩ feedback, a 10 kΩ source and a 2.2 µF input capacitor. Both capacitor voltages evolve with the input. Half-band FIR filters handle interpolation and decimation. The wet output includes an 18 Hz DC blocker. The oversampling filters add seven samples of delay to the fuzz path.
+
+The NPN model uses representative germanium parameters with 20 nA saturation current, forward gains of 75 and 115, and reverse gain of 2. These are engineering estimates. Individual 2N1308 and AC128 parts vary considerably. The circuit uses the NPN voltage convention even for the PNP-style sound.
+
+For an independent reference run `ngspice -b Tests/FuzzFace.cir`. ngspice is optional and is only used to check the circuit. At 75% fuzz and 64 mV peak input at 220 Hz, ngspice 44.2 reports 4.3757 V quiescent Q2 collector bias, 4.5926 V average and 6.0189 V RMS over 50–100 ms. The offline tests compare the real-time solver with these results at 44.1, 48 and 96 kHz.
 
 ## Voice mode
 
@@ -103,6 +126,8 @@ Open **DCO + LFO** in the header. Each of the four MIDI notes drives two motors 
 - **Filter** gives each DCO voice its own drive, cutoff, resonance, envelope depth and state-variable filter. Choose LP 24, BP 12, HP 12 or AP 12. The filter and amp each have their own ADSR, independent of both motor banks.
 - **LFO 01–03** run freely from 0.01 to 20 Hz. Choose sine, triangle, rising saw, square or sample and hold. Select a destination and move Depth away from zero. Negative depth inverts the modulation. The traces show the running LFO signals before depth scaling, even when the destination is Off.
 - **Destinations** include pitch, level, cutoff, resonance and drive on each of the three layers, plus DCO noise, DCO fold and Cross-Mod. At full depth, pitch swings by up to 2 semitones, cutoff by 4 octaves, drive by 18 dB, resonance by 75 percentage points and the other percentages by 100 points. Multiple LFOs on one destination add before the parameter limits apply. Motor pitch modulation goes through acceleration and braking.
+- **MOTOR PAN** moves the eight pan positions with a 45° offset between successive motors. Each LFO uses its selected shape, including delayed sample-and-hold changes. The small green indicators show the actual positions after modulation and width. The knobs show the saved trims. Select Stereo for individual movement.
+- **STEREO WIDTH** changes the spread in either routing mode. Multiple LFOs sum before the width is clamped between mono and full spread. Try LFO 01 at 0.32 Hz and +65% on Motor Pan, then LFO 02 at 0.12 Hz and +20% on Stereo Width.
 
 For a moving pad, start with the DCO triangle, Noise at 8%, Fold at 35% and Cutoff at 1.5 kHz. Set LFO 01 to a 0.35 Hz sine on DCO cutoff at +30%, LFO 02 to a 2 Hz triangle on DCO fold at +20%, and LFO 03 to a 4.8 Hz sine on DCO pitch at +4%.
 
@@ -134,6 +159,8 @@ The GitHub Actions workflow builds a native x64 VST3 with Visual Studio 2022. Th
 
 - `Source/Engine.*` contains the DSP and voice allocator, independent of JUCE.
 - `Source/Processor.*` contains MIDI scheduling, host parameters, state recall and audio routing.
+- `Source/Sequencer.h` handles the held keys, clock, ties, ratchets and pitch sequence.
+- `Source/FuzzFace.h` solves the stereo channels independently. `Tests/FuzzFace.cir` is the reference netlist.
 - `Source/Editor.*` contains the custom UI and animated motor display.
 - `Tests/Tests.cpp` contains the offline checks.
 
