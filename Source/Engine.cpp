@@ -136,22 +136,36 @@ float Filter::process (float x, float fc, float res, int type)
     return type == 0 ? lp4 : y;
 }
 
-float Motor::tick (float target, const Bank& p, float up, float down, float gain, float rate)
+void Motor::advanceRotation (float targetHz, float up, float down, float driftScale, float rate)
 {
-    speed += (target - speed) * (target > speed ? up : down);
-    if (target == 0 && speed < .01f) speed = 0;
+    // One simulated revolution per oscillator period. Brake independently of the VCA.
+    const float target = targetHz * 60;
+    currentRPM += (target - currentRPM) * (target > currentRPM ? up : down);
+    if (target == 0 && currentRPM < .6f) currentRPM = 0;
     if (--countdown <= 0)
     {
         driftGoal = randomBipolar (seed) * .0014f;
         countdown = int (rate * (.04f + float (seed >> 16) * .000001f));
     }
     drift += (driftGoal - drift) * (45.f / rate);
-    hz = speed * (1 + drift);
-    const float dt = hz / rate;
-    phase += dt;
+    rotor.rpm = currentRPM * (1 + drift * driftScale);
+    const float hz = rotor.hz();
+    phase += hz / rate;
     if (phase >= 1) phase -= 1;
-    // Attenuate sub-audio rotation as the motor passes through rest.
-    const float raw = oscillator (int (p[wave]), float (phase), dt) * std::min (1.f, hz / 12);
+
+    // A bounded visual speed avoids aliasing fast audio cycles at display rates.
+    // Integrating here keeps motion independent of UI stalls and editor lifetime.
+    displayTurns += (4.0 * hz / (400.0 + hz)) / rate;
+    if (displayTurns >= 1) displayTurns -= 1;
+    rotor.turns = float (displayTurns);
+}
+
+float Motor::tick (float target, const Bank& p, float up, float down, float gain, float rate)
+{
+    advanceRotation (target, up, down, p[driftAmount] * .01f, rate);
+    if (ampEnv.stage == Envelope::idle) return 0;
+    const float hz = rotor.hz();
+    const float raw = oscillator (int (p[wave]), float (phase), hz / rate) * std::min (1.f, hz / 12);
     return process (raw, p, gain, rate);
 }
 
@@ -229,6 +243,8 @@ void Engine::prepare (float sampleRate, const Patch& p)
     offsets = {};
     lfos = {};
     slots = {};
+    keys = {};
+    nextSlot = 0;
     bends.fill (1);
     pedals.fill (false);
     serial = 0;
@@ -249,28 +265,84 @@ bool Engine::Slot::sounding() const
     return dco.ampEnv.stage != Envelope::idle || motors[0].ampEnv.stage != Envelope::idle || motors[1].ampEnv.stage != Envelope::idle;
 }
 
-void Engine::noteOn (int channel, int note, float velocity)
+void Engine::setPatch (const Patch& p)
 {
-    // Reuse the most recently released pair for legato motor motion. Steal the
-    // oldest gated note only when all four pairs are occupied.
-    Slot* chosen = nullptr;
-    for (auto& s : slots)
-    {
-        if (s.note == note && s.channel == channel) { chosen = &s; break; }
-        if (! chosen || (! s.gated && chosen->gated)
-            || (s.gated == chosen->gated && (s.gated ? s.age < chosen->age : s.age > chosen->age)))
-            chosen = &s;
-    }
-    auto& slot = *chosen;
+    goal = p;
+    if (p.unison == current.unison) return;
+    current.unison = p.unison;
+    // Revoice keys on a live mode change without resetting any motor.
+    for (auto& slot : slots)
+        if (slot.gated) release (slot);
+    nextSlot = 0;
+    restoreKeys();
+}
+
+void Engine::trigger (Slot& slot, int channel, int note)
+{
+    const auto& key = keys[channel - 1][note];
     slot.channel = channel;
     slot.note = note;
-    slot.held = slot.gated = true;
-    slot.age = ++serial;
-    slot.velocity = velocity;
-    if (! slot.sounding()) slot.gain = velocity;
+    slot.held = key.presses > 0;
+    slot.gated = true;
+    slot.age = key.age;
+    // Attenuate a four-way stack while leaving release tails at their current gain.
+    slot.velocity = key.velocity * (current.unison ? .5f : 1.f);
+    if (! slot.sounding()) slot.gain = slot.velocity;
     slot.pitch = 440 * std::exp2 ((note - 69) / 12.f);
     for (auto& m : slot.motors) m.start();
     slot.dco.start();
+}
+
+void Engine::playUnison (int channel, int note)
+{
+    for (auto& slot : slots) trigger (slot, channel, note);
+}
+
+void Engine::restoreKeys()
+{
+    // Only needed on mode changes and unison fallback. Take the four newest
+    // distinct keys without allocating memory or replaying MIDI events.
+    struct Note { int channel, note; uint64_t age; };
+    std::array<Note, 4> recent {};
+    for (int c = 0; c < 16; ++c)
+        for (int n = 0; n < 128; ++n)
+        {
+            Note candidate { c + 1, n, keys[c][n].age };
+            if (candidate.age == 0) continue;
+            for (auto& key : recent)
+                if (candidate.age > key.age) std::swap (candidate, key);
+        }
+    if (current.unison)
+    {
+        if (recent[0].age != 0) playUnison (recent[0].channel, recent[0].note);
+        return;
+    }
+    for (int i = 3; i >= 0; --i)
+        if (recent[i].age != 0)
+        {
+            trigger (slots[nextSlot], recent[i].channel, recent[i].note);
+            nextSlot = (nextSlot + 1) % 4;
+        }
+}
+
+void Engine::noteOn (int channel, int note, float velocity)
+{
+    auto& key = keys[channel - 1][note];
+    key.age = ++serial;
+    key.velocity = velocity;
+    ++key.presses;
+    if (current.unison) return playUnison (channel, note);
+
+    // Scan from the rotating cursor, including for repeated notes. If every
+    // slot is gated, steal at the cursor and advance just as on a free hit.
+    int chosen = nextSlot;
+    for (int offset = 0; offset < 4; ++offset)
+    {
+        const int index = (nextSlot + offset) % 4;
+        if (! slots[index].gated) { chosen = index; break; }
+    }
+    trigger (slots[chosen], channel, note);
+    nextSlot = (chosen + 1) % 4;
 }
 
 void Engine::release (Slot& s)
@@ -283,19 +355,48 @@ void Engine::release (Slot& s)
 
 void Engine::noteOff (int channel, int note)
 {
-    for (auto& s : slots)
-        if (s.note == note && s.channel == channel && s.held)
+    auto& key = keys[channel - 1][note];
+    if (key.presses == 0) return;
+    --key.presses;
+    if (key.presses == 0 && ! pedals[channel]) key.age = 0;
+    if (current.unison)
+    {
+        if (key.presses || ! slots[0].gated || slots[0].channel != channel || slots[0].note != note) return;
+        for (auto& slot : slots)
         {
-            s.held = false;
-            if (! pedals[channel]) release (s);
+            slot.held = false;
+            if (! pedals[channel]) release (slot);
         }
+        if (! pedals[channel]) restoreKeys();
+        return;
+    }
+
+    // Pair overlapping strikes of the same key FIFO. Ignore an older off
+    // belonging to a stolen copy instead of cutting a later strike short.
+    Slot* oldest = nullptr;
+    int held = 0;
+    for (auto& slot : slots)
+        if (slot.held && slot.channel == channel && slot.note == note)
+        {
+            ++held;
+            if (! oldest || slot.age < oldest->age) oldest = &slot;
+        }
+    if (oldest && held > key.presses)
+    {
+        oldest->held = false;
+        if (! pedals[channel]) release (*oldest);
+    }
 }
 
 void Engine::pedal (int channel, bool down)
 {
     pedals[channel] = down;
+    if (down) return;
+    for (auto& key : keys[channel - 1])
+        if (key.presses == 0) key.age = 0;
     for (auto& s : slots)
-        if (! down && s.channel == channel && s.gated && ! s.held) release (s);
+        if (s.channel == channel && s.gated && ! s.held) release (s);
+    if (current.unison && ! slots[0].gated) restoreKeys();
 }
 
 void Engine::bend (int channel, int wheel)
@@ -306,6 +407,7 @@ void Engine::bend (int channel, int wheel)
 void Engine::allOff (int channel, bool immediate)
 {
     pedals[channel] = false;
+    keys[channel - 1] = {};
     for (auto& s : slots)
         if (s.channel == channel)
         {
@@ -322,6 +424,7 @@ void Engine::allOff (int channel, bool immediate)
             s.gated = s.held = false;
         }
     if (immediate) dc = {};
+    if (current.unison && ! slots[0].gated) restoreKeys();
 }
 
 void Engine::modulate (std::array<Bank, 3>& banks, float& cross)
@@ -375,12 +478,16 @@ Stereo Engine::next()
         const float up = i == digital ? 0 : coefficient (p[accel], rate);
         const float down = i == digital ? 0 : coefficient (p[brake], rate);
         const float ratio = std::exp2 (p[tune] / 12);
+        // Symmetric cents about the bank tuning, with independent motor drift.
+        const float inner = current.unison && i != digital ? std::exp2 (p[detune] / 3600.f) : 1.f;
+        const float outer = inner * inner * inner;
+        const float spread[] { 1 / outer, 1 / inner, inner, outer };
         const float push = std::exp2 (p[drive] / 6.0206f);
         for (int n = 0; n < 4; ++n)
         {
             auto& s = slots[n];
             if (i == 0) smooth (s.gain, s.velocity);
-            const float pitch = std::min (.44f * rate, s.pitch * ratio * bends[s.channel]);
+            const float pitch = std::min (.44f * rate, s.pitch * ratio * spread[n] * bends[s.channel]);
             float value = 0;
             if (i == digital)
             {
@@ -390,7 +497,7 @@ Stereo Engine::next()
             else
             {
                 auto& m = s.motors[i];
-                if (! s.gated && m.speed == 0 && m.ampEnv.stage == Envelope::idle) continue;
+                if (! s.gated && m.currentRPM == 0 && m.ampEnv.stage == Envelope::idle) continue;
                 value = m.tick (s.gated ? pitch : 0, p, up, down, push, rate);
                 if (i == 0) modulator[n] = std::tanh (value);
                 else value *= 1 + cross * .01f * modulator[n];

@@ -57,6 +57,21 @@ public:
 
     void paint (Graphics& g) override
     {
+        if (getHeight() < 40)
+        {
+            const auto width = float (getWidth());
+            const float fraction = float (valueToProportionOfLength (getValue()));
+            label (g, caption, { 0, 0, getWidth(), 20 }, 12, secondary, Justification::centredLeft, true);
+            label (g, displayValue (spec, float (getValue())), { 0, 0, getWidth(), 20 },
+                   13, white, Justification::centredRight);
+            g.setColour (rim);
+            g.fillRoundedRectangle (0, 24, width, 3, 1.5f);
+            g.setColour (accent);
+            const float x = 4 + fraction * (width - 8);
+            g.fillRoundedRectangle (0, 24, x, 3, 1.5f);
+            g.fillEllipse (x - 4, 21.5f, 8, 8);
+            return;
+        }
         const float r = wide ? 26.f : getWidth() < 90 ? 21.f : 28.f;
         const Point<float> c (wide ? 31.f : getWidth() * .5f, getHeight() * .5f);
         const float start = -.39f * tau, end = .39f * tau;
@@ -143,11 +158,21 @@ class Choice final : public Component
         int shape;
     };
 public:
-    Choice (Processor& processor, int layer, Param type, Colour colour)
-        : attachment (*processor.state.getParameter (paramID (layer, type)), [this] (float v)
+    explicit Choice (Processor& processor)
+        : attachment (*processor.state.getParameter ("voiceMode"), [this] (float v) { select (int (v)); })
+    {
+        for (int j = 0; j < 2; ++j)
         {
-            for (int j = 0; j < 4; ++j) buttons[j]->setToggleState (j == int (v), dontSendNotification);
-        })
+            auto* key = buttons.add (new Key (j == 0 ? "POLY" : "UNISON", white, -1));
+            key->setComponentID (j == 0 ? "poly" : "unison");
+            key->onClick = [this, j] { attachment.setValueAsCompleteGesture (float (j)); };
+            addAndMakeVisible (key);
+        }
+        attachment.sendInitialUpdate();
+    }
+
+    Choice (Processor& processor, int layer, Param type, Colour colour)
+        : attachment (*processor.state.getParameter (paramID (layer, type)), [this] (float v) { select (int (v)); })
     {
         const StringArray labels = type == wave ? StringArray { "SINE", "SAW", "SQUARE", layer == digital ? "TRI" : "M" }
                                                 : StringArray { "LP 24", "BP 12", "HP 12", "AP 12" };
@@ -163,10 +188,16 @@ public:
     }
     void resized() override
     {
-        for (int j = 0; j < 4; ++j)
-            buttons[j]->setBounds (j * getWidth() / 4, 0, getWidth() / 4, getHeight());
+        const int width = getWidth() / buttons.size();
+        for (int j = 0; j < buttons.size(); ++j)
+            buttons[j]->setBounds (j * width, 0, width, getHeight());
     }
 private:
+    void select (int index)
+    {
+        for (int j = 0; j < buttons.size(); ++j)
+            buttons[j]->setToggleState (j == index, dontSendNotification);
+    }
     OwnedArray<Key> buttons;
     ParameterAttachment attachment;
 };
@@ -204,9 +235,32 @@ void rotor (Graphics& g, Point<float> c, float angle, Colour colour, float hz, i
     label (g, running ? String (hz, 1) + " Hz" : "0.0 Hz",
            { int (c.x) - 60, int (c.y) + 49, 120, 19 }, 14, running ? colour : secondary);
 }
+
+class RotorDisplay final : public Component
+{
+public:
+    void bind (int motor)
+    {
+        index = motor;
+        setComponentID ("rotor" + String (motor + 1));
+        setName ("Motor " + String (motor + 1));
+    }
+    void update (RotorState snapshot)
+    {
+        state = snapshot;
+        repaint();
+    }
+    void paint (Graphics& g) override
+    {
+        rotor (g, { 60, 48 }, tau * state.turns, index < 4 ? amber : aqua, state.hz(), index);
+    }
+private:
+    int index = 0;
+    RotorState state;
+};
 }
 
-class Editor::Panel final : public juce::Component, private juce::Timer
+class Editor::Panel final : public juce::Component, public juce::Timer
 {
 public:
     explicit Panel (Processor& p) : processor (p)
@@ -227,24 +281,48 @@ public:
             button->setColour (TextButton::textColourOnId, dark);
             button->setColour (TextButton::textColourOffId, white);
         }
-        motors.setBounds (370, 27, 86, 36);
-        modulation.setBounds (461, 27, 108, 36);
+        motors.setBounds (299, 36, 77, 33);
+        modulation.setBounds (380, 36, 97, 33);
         motors.onClick = [this] { showDigital (false); };
         modulation.onClick = [this] { showDigital (true); };
         modulation.setComponentID ("digitalPage");
         motors.setComponentID ("motorsPage");
         showDigital (false);
 
+        auto* allocation = controls.add (new Choice (p));
+        allocation->setBounds (493, 35, 144, 35);
+        allocation->setComponentID ("voiceMode");
+        addAndMakeVisible (allocation);
+        motorPage.setComponentID ("motorBank");
+        for (int i = 0; i < 8; ++i)
+        {
+            rotors[i].bind (i);
+            rotors[i].setBounds (37 + 548 * (i / 4) + (i % 4) * 126, 137, 120, 118);
+            motorPage.addAndMakeVisible (rotors[i]);
+        }
+
         routing = new Menu (p, "routing", aqua);
         controls.add (routing);
         addAndMakeVisible (routing);
-        routing->setBounds (593, 37, 113, 31);
+        routing->setBounds (653, 36, 110, 33);
         routing->onChange = [this] { repaint(); };
         for (int layer = 0; layer < 3; ++layer)
         {
             const int x = layer == 1 ? 582 : 34;
             auto& page = layer == digital ? digitalPage : motorPage;
             const auto colour = layer == digital ? violet : layer == 0 ? amber : aqua;
+            if (layer != digital)
+                for (auto param : { detune, driftAmount })
+                {
+                    auto* bar = new Dial (p, paramID (layer, param), specs[param],
+                                          param == detune ? "DETUNE" : "DRIFT", colour, false);
+                    controls.add (bar);
+                    bar->setSliderStyle (Slider::LinearHorizontal);
+                    bar->setTooltip (param == detune ? "Unison spread in cents above and below pitch"
+                                                     : "Motor drift in both modes. 100% is the original drift.");
+                    bar->setBounds (x + (param == detune ? 137 : 290), 100, 128, 33);
+                    page.addAndMakeVisible (bar);
+                }
             for (auto type : { wave, mode })
             {
                 auto* selector = controls.add (new Choice (p, layer, type, colour));
@@ -288,29 +366,31 @@ public:
             const auto& spec = j == 0 ? crossSpec : masterSpec;
             auto* knob = controls.add (new Dial (p, spec.id, spec, j == 0 ? "CROSS-MOD" : "MASTER",
                                                 j == 0 ? aqua : white, true));
-            knob->setBounds (748 + j * 191, 9, 174, 72);
+            knob->setBounds (785 + j * 171, 9, 160, 72);
             addAndMakeVisible (knob);
         }
         timerCallback();
-        startTimerHz (50);
+        startTimerHz (60);
     }
 
     void paint (juce::Graphics& g) override
     {
         g.fillAll (dark);
         // Slotted disc mark
-        const Point<float> centre { 48, 45 };
+        const Point<float> centre { 44, 45 };
         for (int j = 0; j < 8; ++j)
             arc (g, centre, 21, j * tau / 8, (j + .77f) * tau / 8, 7, j < 4 ? aqua : amber);
         disc (g, centre, 10, white, secondary);
         disc (g, centre, 4, dark, dark);
-        label (g, "MotorSynthClone", { 89, 12, 350, 39 }, 33, white, Justification::centredLeft, true);
-        label (g, "8 MOTORS    /    4 DIGITAL VOICES", { 91, 50, 335, 20 }, 13, secondary,
+        label (g, "MotorSynthClone", { 80, 13, 214, 39 }, 27, white, Justification::centredLeft, true);
+        label (g, "8 MOTORS    /    4 DIGITAL VOICES", { 81, 50, 214, 20 }, 12, secondary,
                Justification::centredLeft, true);
         g.setColour (rim);
-        g.drawVerticalLine (722, 21, 70);
-        g.drawVerticalLine (913, 21, 70);
-        label (g, "MOTOR OUT", { 593, 13, 113, 20 }, 12, secondary, Justification::centredLeft, true);
+        g.drawVerticalLine (774, 21, 70);
+        g.drawVerticalLine (947, 21, 70);
+        label (g, "ENGINE", { 300, 13, 160, 20 }, 12, secondary, Justification::centredLeft, true);
+        label (g, "VOICE MODE", { 494, 13, 140, 20 }, 12, secondary, Justification::centredLeft, true);
+        label (g, "MOTOR OUT", { 654, 13, 110, 20 }, 12, secondary, Justification::centredLeft, true);
         const bool dco = digitalPage.isVisible();
         if (dco) paintLfos (g);
         for (int layer = 0; layer < (dco ? 1 : 2); ++layer)
@@ -331,12 +411,6 @@ public:
             const String output = dco ? "DCO   /   CENTER" : ! split ? "MIXED" : layer == 0 ? "LEFT" : "RIGHT";
             label (g, output, { x + 338, 104, 178, 24 }, 13, secondary, Justification::centredRight, true);
             if (dco) paintDigital (g);
-            else
-                for (int j = 0; j < 4; ++j)
-                {
-                    const int index = layer * 4 + j;
-                    rotor (g, { float (x + 79 + 126 * j), 185 }, angles[index], colour, speeds[index], index);
-                }
             g.setColour (rim);
             for (int y : { 420, 579 }) g.drawHorizontalLine (y, float (x + 16), float (x + 520));
             g.drawVerticalLine (x + 268, 593, 705);
@@ -416,24 +490,13 @@ private:
 
     void timerCallback() override
     {
-        const auto now = Time::getMillisecondCounterHiRes();
-        const float seconds = jlimit (0.f, .08f, float ((now - previous) * .001));
-        previous = now;
         if (digitalPage.isVisible())
         {
             for (int i = 0; i < 3; ++i) repaint (806, 139 + 192 * i, 277, 51);
             repaint (33, 138, 508, 116);
         }
-        for (int j = 0; j < 8; ++j)
-        {
-            const float hz = processor.motorHz (j);
-            if (speeds[j] == 0 && hz == 0) continue;
-            speeds[j] = hz;
-            // Compress audio frequencies to readable speeds on a 50 Hz display.
-            const float turns = std::min (3.6f, .72f * std::log2 (1 + hz / 95));
-            angles[j] = std::fmod (angles[j] + tau * seconds * turns, tau);
-            if (motorPage.isVisible()) repaint (44 + (j / 4) * 548 + (j % 4) * 126, 137, 106, 118);
-        }
+        for (int i = 0; i < 8; ++i)
+            rotors[i].update (processor.motorState (i));
     }
 
     Processor& processor;
@@ -442,8 +505,7 @@ private:
     Menu* routing = nullptr;
     OwnedArray<Component> controls;
     TooltipWindow tips { this, 700 };
-    std::array<float, 8> speeds {}, angles {};
-    double previous = 0;
+    std::array<RotorDisplay, 8> rotors;
 };
 
 Editor::Editor (Processor& p) : AudioProcessorEditor (p), panel (std::make_unique<Panel> (p))

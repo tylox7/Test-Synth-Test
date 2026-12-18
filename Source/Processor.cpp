@@ -51,7 +51,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
     {
         for (int j = 0; j < count; ++j)
         {
-            if (! usesParameter (i, j)) continue;
+            if (! usesParameter (i, j) || j >= detune) continue;
             const auto& spec = specs[j];
             const auto id = paramID (i, j);
             const auto name = juce::String (i == digital ? "DCO " : i == 0 ? "V1 " : "V2 ") + spec.name;
@@ -87,6 +87,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
         result.add (std::make_unique<juce::AudioParameterChoice> (
             juce::ParameterID { lfoID (i, destination), 1 }, prefix + "Target", names, 0));
     }
+    // Append the new controls so existing automation indices stay unchanged.
+    result.add (std::make_unique<juce::AudioParameterChoice> (
+        juce::ParameterID { "voiceMode", 1 }, "Voice mode", juce::StringArray { "Poly", "Unison" }, 0));
+    for (int i = 0; i < 2; ++i)
+        for (auto j : { detune, driftAmount })
+            add (paramID (i, j), juce::String (i == 0 ? "V1 " : "V2 ") + specs[j].name,
+                 specs[j], patch.banks[i][j]);
     return result;
 }
 
@@ -102,6 +109,7 @@ Processor::Processor()
         for (int j = 0; j < lfoCount; ++j)
             lfoValues[i][j] = state.getRawParameterValue (lfoID (i, j));
     }
+    modeValue = state.getRawParameterValue ("voiceMode");
     splitValue = state.getRawParameterValue ("routing");
     crossValue = state.getRawParameterValue (crossSpec.id);
     masterValue = state.getRawParameterValue (masterSpec.id);
@@ -118,6 +126,7 @@ Patch Processor::readPatch() const
         for (int j = 0; j < lfoCount; ++j)
             p.lfos[i][j] = lfoValues[i][j]->load();
     }
+    p.unison = modeValue->load() >= .5f;
     p.split = splitValue->load();
     p.cross = crossValue->load();
     p.master = masterValue->load();
@@ -140,7 +149,7 @@ void Processor::prepareToPlay (double sampleRate, int)
 void Processor::reset()
 {
     engine.prepare (rate, readPatch());
-    for (auto& s : speeds) s.store (0);
+    for (auto& r : rotors) r.store (RotorState {});
     for (auto& s : digitalHz) s.store (0);
     for (auto& s : digitalAmp) s.store (0);
     for (auto& trace : history)
@@ -209,7 +218,7 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
         digitalAmp[i].store (engine.dcoEnvelope (i), std::memory_order_relaxed);
     }
     for (int i = 0; i < 8; ++i)
-        speeds[i].store (engine.frequency (i / 4, i % 4), std::memory_order_relaxed);
+        rotors[i].store (engine.rotor (i), std::memory_order_relaxed);
 }
 
 void Processor::getStateInformation (juce::MemoryBlock& destination)

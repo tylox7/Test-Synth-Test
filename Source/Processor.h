@@ -35,7 +35,8 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
 
     juce::AudioProcessorValueTreeState state;
-    float motorHz (int index) const { return speeds[index].load (std::memory_order_relaxed); }
+    RotorState motorState (int index) const { return rotors[index].load (std::memory_order_relaxed); }
+    float motorHz (int index) const { return motorState (index).hz(); }
 
     float dcoEnvelope (int index) const { return digitalAmp[index].load (std::memory_order_relaxed); }
     float dcoHz (int index) const { return digitalHz[index].load (std::memory_order_relaxed); }
@@ -51,13 +52,14 @@ private:
     float rate = 48000;
     std::array<std::array<std::atomic<float>*, count>, 3> values {};
     std::array<std::array<std::atomic<float>*, lfoCount>, 3> lfoValues {};
-    std::atomic<float>* splitValue;
+    std::atomic<float> *splitValue, *modeValue;
     juce::ValueTree defaults;
     std::array<std::atomic<float>, 4> digitalHz {}, digitalAmp {};
     std::array<std::array<std::atomic<float>, historySize>, 3> history {};
     std::atomic<int> historyHead { 0 };
     float historyClock = 0;
     std::atomic<float> *crossValue, *masterValue;
-    std::array<std::atomic<float>, 8> speeds {};
+    static_assert (std::atomic<RotorState>::is_always_lock_free);
+    std::array<std::atomic<RotorState>, 8> rotors {};
 };
 }

@@ -56,7 +56,7 @@ void mechanics()
                 check (e.frequency (i, j) > 210, "Inactive motor in chord");
         e.noteOn (1, 57, 1);
         advance (e, rate / 5);
-        check (std::abs (e.frequency (0, 0) - 242) < 1, "Steal preserves downward inertia");
+        check (std::abs (e.frequency (0, 1) - 242) < 1, "Steal preserves downward inertia");
         e.allOff (1, true);
         check (advance (e, 100) == 0, "All sound off");
     }
@@ -221,10 +221,176 @@ void set (Processor& p, const juce::String& id, float value)
     parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
 }
 
+void allocation()
+{
+    Patch p;
+    for (auto& bank : p.banks)
+    {
+        bank[accel] = 5;
+        bank[brake] = 20;
+        bank[ampR] = 2;
+        bank[driftAmount] = 0;
+    }
+    Engine e;
+    e.prepare (48000, p);
+    for (int n = 0; n < 9; ++n)
+    {
+        e.noteOn (1, 69, 1);
+        advance (e, 960);
+        for (int i = 0; i < 8; ++i)
+        {
+            const float expected = i % 4 == n % 4 ? (i < 4 ? 440.f : 220.f) : 0.f;
+            check (std::abs (expected - e.rotor (i).hz()) < .1f, "Repeated key did not rotate through pairs");
+        }
+        e.noteOff (1, 69);
+        advance (e, 3200);
+    }
+
+    e.prepare (48000, p);
+    for (int n = 0; n < 12; ++n)
+    {
+        e.noteOn (1, 60 + n, 1);
+        e.next();
+        check (std::abs (e.dcoHz (n % 4) - 440 * std::exp2 ((n - 9) / 12.f)) < .01f,
+               "Round-robin steal order");
+    }
+    e.noteOff (1, 60); // Already stolen. The replacement must remain gated.
+    e.noteOff (1, 70); // Free slot 2 while slot 0 remains held.
+    e.noteOn (1, 81, 1);
+    advance (e, 960);
+    check (e.dcoHz (0) > 400 && e.dcoHz (2) == 880, "Free pair must win over a held note");
+
+    e.prepare (48000, p);
+    e.noteOn (1, 69, 1);
+    e.noteOn (1, 69, 1);
+    e.noteOff (1, 69);
+    advance (e, 3200);
+    check (e.frequency (0, 0) == 0 && e.frequency (0, 1) > 439, "Overlapping repeated key release");
+
+    p.unison = true;
+    p.banks[0][detune] = 12;
+    p.banks[1][detune] = 24;
+    p.banks[0][brake] = 1000;
+    p.banks[1][brake] = 2000;
+    e.prepare (48000, p);
+    e.noteOn (1, 69, 1);
+    advance (e, 4800);
+    for (int i = 0; i < 8; ++i)
+    {
+        const float base = i < 4 ? 440.f : 220.f;
+        const float cents = 1200 * std::log2 (e.rotor (i).hz() / base);
+        check (std::abs (cents - (2 * (i % 4) - 3) * (i < 4 ? 4 : 8)) < .1f, "Bank detune spread");
+    }
+    e.noteOff (1, 69);
+    advance (e, 12000);
+    std::array<RotorState, 8> before;
+    for (int i = 0; i < 8; ++i) before[i] = e.rotor (i);
+    check (advance (e, 12000) < 1.e-6, "Audible output during silent coast");
+    for (int i = 0; i < 8; ++i)
+    {
+        const auto now = e.rotor (i);
+        const float expectedRatio = i < 4 ? .316228f : .562341f;
+        check (std::abs (now.rpm / before[i].rpm - expectedRatio) < .001f, "Brake independent of gate");
+        check (now.turns != before[i].turns && now.turns >= 0 && now.turns < 1, "Coasting display phase");
+    }
+    e.noteOn (1, 69, 1);
+    e.next();
+    check (e.rotor (0).hz() > 40, "Unison retrigger lost remaining speed");
+    e.noteOn (2, 81, 1);
+    e.next();
+    for (int n = 0; n < 4; ++n) check (e.dcoHz (n) == 880, "Last-note priority");
+    e.pedal (2, true);
+    e.noteOff (2, 81);
+    e.next();
+    check (e.dcoHz (0) == 880, "Unison sustain");
+    e.pedal (2, false);
+    e.next();
+    for (int n = 0; n < 4; ++n) check (e.dcoHz (n) == 440, "Return to held key");
+    p.unison = false;
+    e.setPatch (p);
+    advance (e, 500);
+    check (e.dcoHz (0) == 440 && e.dcoHz (1) == 0, "Unison to Poly");
+    p.unison = true;
+    e.setPatch (p);
+    e.next();
+    for (int n = 0; n < 4; ++n) check (e.dcoHz (n) == 440, "Poly to Unison");
+    e.allOff (1, true);
+    for (int i = 0; i < 8; ++i) check (e.rotor (i).rpm == 0, "Panic must stop all motors");
+
+    p.banks[0][detune] = 0;
+    p.banks[0][driftAmount] = 100;
+    e.prepare (48000, p);
+    e.noteOn (1, 69, 1);
+    advance (e, 24000);
+    check (e.frequency (0, 0) != e.frequency (0, 1), "Independent motor drift");
+}
+
+// Exercise the JUCE timer's actual callback and compare the painted rotor
+// faces without the frequency labels. A changed number alone cannot pass.
+void rotorEditor()
+{
+    Processor p;
+    set (p, "v1_ampR", 2);
+    set (p, "v2_ampR", 2);
+    set (p, "dco_ampR", 2);
+    set (p, "v1_brake", 2000);
+    set (p, "v2_brake", 2000);
+    p.prepareToPlay (48000, 480);
+    std::unique_ptr<juce::AudioProcessorEditor> editor (p.createEditor());
+    juce::Component* panel = nullptr;
+    for (auto* child : editor->getChildren())
+        if (child->findChildWithID ("voiceMode")) panel = child;
+    check (panel != nullptr, "Voice mode panel");
+    auto* timer = dynamic_cast<juce::Timer*> (panel);
+    check (timer != nullptr && timer->getTimerInterval() == 1000 / 60, "60 Hz rotor timer");
+    auto* selector = panel->findChildWithID ("voiceMode");
+    auto* button = dynamic_cast<juce::Button*> (selector->findChildWithID ("unison"));
+    check (button != nullptr, "Unison switch");
+    button->onClick();
+    check (p.state.getRawParameterValue ("voiceMode")->load() == 1, "Unison switch binding");
+
+    juce::AudioBuffer<float> out (2, 480);
+    juce::MidiBuffer events;
+    events.addEvent (juce::MidiMessage::noteOn (1, 69, 1.f), 0);
+    for (int i = 0; i < 20; ++i) p.processBlock (out, events);
+    events.addEvent (juce::MidiMessage::noteOff (1, 69), 0);
+    for (int i = 0; i < 30; ++i) p.processBlock (out, events);
+    auto* bank = panel->findChildWithID ("motorBank");
+    check (bank != nullptr, "Motor page");
+    auto face = [&] (int i)
+    {
+        auto* wheel = bank->findChildWithID ("rotor" + juce::String (i + 1));
+        check (wheel != nullptr, "Missing rotor component");
+        return wheel->createComponentSnapshot ({ 14, 2, 92, 92 });
+    };
+    timer->timerCallback();
+    std::array<juce::Image, 8> images;
+    std::array<RotorState, 8> snapshots;
+    for (int i = 0; i < 8; ++i)
+    {
+        images[i] = face (i);
+        snapshots[i] = p.motorState (i);
+    }
+    for (int i = 0; i < 8; ++i) p.processBlock (out, events);
+    timer->timerCallback();
+    for (int i = 0; i < 8; ++i)
+    {
+        auto state = p.motorState (i);
+        check (state.rpm > 0 && state.rpm < snapshots[i].rpm && state.turns != snapshots[i].turns,
+               "Live rotor binding");
+        const auto after = face (i);
+        int changed = 0;
+        for (int y = 0; y < 92; ++y)
+            for (int x = 0; x < 92; ++x)
+                if (images[i].getPixelAt (x, y) != after.getPixelAt (x, y)) ++changed;
+        check (changed > 100, "Rotor face failed to animate during silent brake");
+    }
+}
+
 void stateAndMono()
 {
     Processor p, mono;
-    check (p.getParameters().size() == 69, "Host parameter count");
+    check (p.getParameters().size() == 74, "Host parameter count");
     juce::AudioBuffer<float> stereo (2, 512), single (1, 512);
     juce::MidiBuffer events;
     auto buses = mono.getBusesLayout();
@@ -240,6 +406,8 @@ void stateAndMono()
         check (single.getSample (0, i) == .5f * (stereo.getSample (0, i) + stereo.getSample (1, i)),
                "Mono fold-down");
 
+    set (p, "voiceMode", 1);
+    set (p, "v2_detune", 35);
     set (p, "lfo3_target", 13);
     set (p, "lfo3_amount", -67);
     set (p, "dco_noise", 38);
@@ -251,7 +419,8 @@ void stateAndMono()
     for (int i = tree.getNumChildren(); --i >= 0;)
     {
         const auto id = tree.getChild (i).getProperty ("id").toString();
-        if (id.startsWith ("dco_") || id.startsWith ("lfo") || id == "routing")
+        if (id.startsWith ("dco_") || id.startsWith ("lfo") || id == "routing"
+            || id == "voiceMode" || id.endsWith ("_detune") || id.endsWith ("_drift"))
             tree.removeChild (i, nullptr);
     }
     check (tree.getNumChildren() == 38, "Phase 1 state shape");
@@ -259,7 +428,7 @@ void stateAndMono()
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
     auto value = [&] (const char* id) { return p.state.getRawParameterValue (id)->load(); };
     check (value ("v1_cutoff") == 730 && value ("routing") == 0 && value ("dco_level") == 0
-           && value ("lfo3_target") == 0, "Legacy state migration");
+           && value ("lfo3_target") == 0 && value ("voiceMode") == 0 && value ("v2_detune") == 12, "Legacy state migration");
     p.reset();
     events.addEvent (juce::MidiMessage::noteOn (1, 60, 1.f), 0);
     p.processBlock (stereo, events);
@@ -267,7 +436,8 @@ void stateAndMono()
         check (stereo.getSample (0, i) == stereo.getSample (1, i), "Legacy mixed routing");
     p.setStateInformation (saved.getData(), int (saved.getSize()));
     check (value ("lfo3_target") == 13 && value ("lfo3_amount") == -67
-           && value ("dco_noise") == 38 && value ("routing") == 1, "Digital state recall");
+           && value ("dco_noise") == 38 && value ("routing") == 1
+           && value ("voiceMode") == 1 && value ("v2_detune") == 35, "Digital and unison state recall");
 }
 
 void processorTest (const char* screenshot, const char* second)
@@ -335,6 +505,8 @@ int main (int argc, char** argv)
         mechanics();
         sound();
         routingAndDigital();
+        allocation();
+        rotorEditor();
         stateAndMono();
         processorTest (argc > 1 ? argv[1] : nullptr, argc > 2 ? argv[2] : nullptr);
         std::cout << "MotorSynthClone checks passed.\n";

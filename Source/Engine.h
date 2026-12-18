@@ -7,7 +7,7 @@ namespace motor
 enum Param
 {
     wave, accel, brake, tune, level, mode, drive, cutoff, resonance, depth,
-    filterA, filterD, filterS, filterR, ampA, ampD, ampS, ampR, noise, fold, count
+    filterA, filterD, filterS, filterR, ampA, ampD, ampS, ampR, noise, fold, detune, driftAmount, count
 };
 
 struct Spec
@@ -39,7 +39,9 @@ inline constexpr std::array<Spec, count> specs {{
     { "ampS", "Amp sustain", "%", 0, 100, 50, 78 },
     { "ampR", "Amp release", "ms", 1, 8000, 350, 210 },
     { "noise", "Noise", "%", 0, 100, 50, 0 },
-    { "fold", "Fold", "%", 0, 100, 50, 20 }
+    { "fold", "Fold", "%", 0, 100, 50, 20 },
+    { "detune", "Detune", "ct", 0, 50, 25, 12 },
+    { "drift", "Drift", "%", 0, 200, 100, 100 }
 }};
 inline constexpr Spec crossSpec { "cross", "Cross-Mod", "%", 0, 100, 50, 0 };
 inline constexpr Spec masterSpec { "master", "Master", "dB", -60, 6, -12, -6 };
@@ -47,7 +49,8 @@ inline constexpr Spec masterSpec { "master", "Master", "dB", -60, 6, -12, -6 };
 constexpr int digital = 2;
 constexpr bool usesParameter (int layer, int index)
 {
-    return layer == digital ? index != accel && index != brake : index < noise;
+    return layer == digital ? index < detune && index != accel && index != brake
+                            : index < noise || index >= detune;
 }
 
 enum LfoParam { shape, speedHz, amount, destination, lfoCount };
@@ -76,6 +79,7 @@ struct Patch
     Patch();
     std::array<Bank, 3> banks {};
     std::array<LfoSettings, 3> lfos {{{ 0, .5f, 0, 0 }, { 1, 2, 0, 0 }, { 0, 5, 0, 0 }}};
+    bool unison = false;
     float split = 1;
     float cross = crossSpec.initial, master = masterSpec.initial;
 };
@@ -108,12 +112,21 @@ struct VoicePath
     float process (float input, const Bank&, float gain, float rate);
 };
 
+// One atomic snapshot per motor. Turns is the slow display phase in [0, 1).
+struct RotorState
+{
+    float rpm = 0, turns = 0;
+    float hz() const { return rpm / 60; }
+};
+
 struct Motor : VoicePath
 {
-    double phase = 0;
-    float speed = 0, hz = 0, drift = 0, driftGoal = 0;
+    double phase = 0, displayTurns = 0;
+    float currentRPM = 0, drift = 0, driftGoal = 0;
+    RotorState rotor;
     uint32_t seed = 1;
     int countdown = 0;
+    void advanceRotation (float targetHz, float up, float down, float driftScale, float rate);
     float tick (float target, const Bank&, float up, float down, float gain, float sampleRate);
 };
 
@@ -143,7 +156,7 @@ class Engine
 {
 public:
     void prepare (float sampleRate, const Patch&);
-    void setPatch (const Patch& p) { goal = p; }
+    void setPatch (const Patch&);
     void noteOn (int channel, int note, float velocity);
     void noteOff (int channel, int note);
     void pedal (int channel, bool down);
@@ -153,7 +166,9 @@ public:
     float dcoEnvelope (int slot) const { return slots[slot].dco.ampEnv.value; }
     float dcoHz (int slot) const { return slots[slot].dco.hz; }
     float lfoValue (int index) const { return lfos[index].output; }
-    float frequency (int layer, int slot) const { return slots[slot].motors[layer].hz; }
+    // Bank-major display order: pairs (0,4), (1,5), (2,6), (3,7).
+    RotorState rotor (int index) const { return slots[index % 4].motors[index / 4].rotor; }
+    float frequency (int layer, int slot) const { return rotor (layer * 4 + slot).hz(); }
 
 private:
     struct Slot
@@ -166,6 +181,17 @@ private:
         float pitch = 0, velocity = 0, gain = 0;
         bool sounding() const;
     };
+    struct Key
+    {
+        uint64_t age = 0; // Nonzero while held or sustained.
+        int presses = 0;
+        float velocity = 0;
+    };
+    std::array<std::array<Key, 128>, 16> keys {};
+    int nextSlot = 0;
+    void trigger (Slot&, int channel, int note);
+    void playUnison (int channel, int note);
+    void restoreKeys();
     void release (Slot&);
     std::array<Slot, 4> slots {};
     std::array<float, 17> bends {};
