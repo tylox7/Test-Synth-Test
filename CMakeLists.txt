@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MotorSynthClone VERSION 1.0.0 LANGUAGES C CXX)
+project(MotorSynthClone VERSION 1.1.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "MotorSynthClone requires a 64-bit toolchain. For Visual Studio use -A x64.")

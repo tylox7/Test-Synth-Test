@@ -5,12 +5,19 @@ namespace motor
 {
 juce::String paramID (int layer, int parameter)
 {
-    return juce::String (layer == 0 ? "v1_" : "v2_") + specs[parameter].id;
+    return juce::String (layer == digital ? "dco_" : layer == 0 ? "v1_" : "v2_") + specs[parameter].id;
+}
+
+juce::String lfoID (int index, int parameter)
+{
+    constexpr const char* suffix[] { "shape", "rate", "amount", "target" };
+    return "lfo" + juce::String (index + 1) + "_" + suffix[parameter];
 }
 
 juce::String displayValue (const Spec& spec, float v)
 {
     const juce::String unit (spec.unit);
+    if (unit == "Hz" && spec.low < 1) return juce::String (v, 2) + " Hz";
     if (unit == "Hz" && v >= 1000) return juce::String (v * .001f, 2) + " kHz";
     if (unit == "ms" && v >= 1000) return juce::String (v * .001f, 2) + " s";
     const int digits = unit == "st" ? 2 : (unit == "oct" || unit == "dB" ? 1 : 0);
@@ -23,7 +30,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
     auto add = [&] (juce::String id, juce::String name, Spec spec, float initial)
     {
         const juce::String unit (spec.unit);
-        const float interval = unit == "st" || unit == "oct" ? .01f : unit == "dB" ? .1f : 1.f;
+        const float interval = unit == "st" || unit == "oct" || (unit == "Hz" && spec.low < 1) ? .01f : unit == "dB" ? .1f : 1.f;
         juce::NormalisableRange<float> range (spec.low, spec.high, interval);
         range.setSkewForCentre (spec.centre);
         auto attr = juce::AudioParameterFloatAttributes()
@@ -40,23 +47,46 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
     };
 
     const Patch patch;
-    for (int i = 0; i < 2; ++i)
+    auto addLayer = [&] (int i)
+    {
         for (int j = 0; j < count; ++j)
         {
+            if (! usesParameter (i, j)) continue;
             const auto& spec = specs[j];
             const auto id = paramID (i, j);
-            const auto name = juce::String (i == 0 ? "V1 " : "V2 ") + spec.name;
+            const auto name = juce::String (i == digital ? "DCO " : i == 0 ? "V1 " : "V2 ") + spec.name;
             if (j == wave || j == mode)
             {
-                auto labels = j == wave ? juce::StringArray { "Sine", "Saw", "Square", "M" }
+                auto labels = j == wave ? juce::StringArray { "Sine", "Saw", "Square", i == digital ? "Triangle" : "M" }
                                         : juce::StringArray { "LP 24", "BP 12", "HP 12", "AP 12" };
                 result.add (std::make_unique<juce::AudioParameterChoice> (
                     juce::ParameterID { id, 1 }, name, labels, int (patch.banks[i][j])));
             }
             else add (id, name, spec, patch.banks[i][j]);
         }
+    };
+    // Keep all Phase 1 parameter IDs and indices in their original order.
+    addLayer (0);
+    addLayer (1);
     for (auto spec : { crossSpec, masterSpec })
         add (spec.id, spec.name, spec, spec.initial);
+    addLayer (digital);
+    result.add (std::make_unique<juce::AudioParameterChoice> (
+        juce::ParameterID { "routing", 1 }, "Motor routing", juce::StringArray { "Mixed", "Split L / R" }, 1));
+    juce::StringArray names;
+    for (const auto& t : targets) names.add (t.name);
+    for (int i = 0; i < 3; ++i)
+    {
+        const auto prefix = "LFO " + juce::String (i + 1) + " ";
+        const auto& settings = patch.lfos[i];
+        result.add (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID { lfoID (i, shape), 1 }, prefix + "Shape",
+            juce::StringArray { "Sine", "Triangle", "Saw", "Square", "Sample & hold" }, int (settings[shape])));
+        add (lfoID (i, speedHz), prefix + "Rate", rateSpec, settings[speedHz]);
+        add (lfoID (i, amount), prefix + "Depth", amountSpec, settings[amount]);
+        result.add (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID { lfoID (i, destination), 1 }, prefix + "Target", names, 0));
+    }
     return result;
 }
 
@@ -64,9 +94,15 @@ Processor::Processor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       state (*this, nullptr, "MotorSynthClone", layout())
 {
-    for (int i = 0; i < 2; ++i)
+    defaults = state.copyState();
+    for (int i = 0; i < 3; ++i)
+    {
         for (int j = 0; j < count; ++j)
-            values[i][j] = state.getRawParameterValue (paramID (i, j));
+            if (usesParameter (i, j)) values[i][j] = state.getRawParameterValue (paramID (i, j));
+        for (int j = 0; j < lfoCount; ++j)
+            lfoValues[i][j] = state.getRawParameterValue (lfoID (i, j));
+    }
+    splitValue = state.getRawParameterValue ("routing");
     crossValue = state.getRawParameterValue (crossSpec.id);
     masterValue = state.getRawParameterValue (masterSpec.id);
     reset();
@@ -75,9 +111,14 @@ Processor::Processor()
 Patch Processor::readPatch() const
 {
     Patch p;
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 3; ++i)
+    {
         for (int j = 0; j < count; ++j)
-            p.banks[i][j] = values[i][j]->load();
+            if (values[i][j] != nullptr) p.banks[i][j] = values[i][j]->load();
+        for (int j = 0; j < lfoCount; ++j)
+            p.lfos[i][j] = lfoValues[i][j]->load();
+    }
+    p.split = splitValue->load();
     p.cross = crossValue->load();
     p.master = masterValue->load();
     return p;
@@ -100,6 +141,21 @@ void Processor::reset()
 {
     engine.prepare (rate, readPatch());
     for (auto& s : speeds) s.store (0);
+    for (auto& s : digitalHz) s.store (0);
+    for (auto& s : digitalAmp) s.store (0);
+    for (auto& trace : history)
+        for (auto& s : trace) s.store (0, std::memory_order_relaxed);
+    historyHead.store (0);
+    historyClock = 0;
+}
+
+Processor::Trace Processor::lfoHistory (int index) const
+{
+    Trace trace;
+    const int first = historyHead.load (std::memory_order_acquire);
+    for (int i = 0; i < historySize; ++i)
+        trace[i] = history[index][(first + i) % historySize].load (std::memory_order_relaxed);
+    return trace;
 }
 
 void Processor::handle (const juce::MidiMessage& m)
@@ -117,11 +173,28 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
     juce::ScopedNoDenormals noDenormals;
     engine.setPatch (readPatch());
     const int size = audio.getNumSamples();
-    auto* output = audio.getWritePointer (0);
+    auto* left = audio.getWritePointer (0);
+    auto* right = audio.getNumChannels() == 2 ? audio.getWritePointer (1) : nullptr;
     int cursor = 0;
     auto renderTo = [&] (int end)
     {
-        while (cursor < end) output[cursor++] = engine.next();
+        while (cursor < end)
+        {
+            const auto sample = engine.next();
+            left[cursor] = right != nullptr ? sample.left : sample.mono();
+            if (right != nullptr) right[cursor] = sample.right;
+            ++cursor;
+            // Downsample the LFO monitors at 60 Hz, independent of host block size.
+            historyClock += 60;
+            if (historyClock >= rate)
+            {
+                historyClock -= rate;
+                const int head = historyHead.load (std::memory_order_relaxed);
+                for (int i = 0; i < 3; ++i)
+                    history[i][head].store (engine.lfoValue (i), std::memory_order_relaxed);
+                historyHead.store ((head + 1) % historySize, std::memory_order_release);
+            }
+        }
     };
     for (const auto event : midi)
     {
@@ -130,7 +203,11 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
     }
     renderTo (size);
     midi.clear();
-    if (audio.getNumChannels() == 2) audio.copyFrom (1, 0, audio, 0, 0, size);
+    for (int i = 0; i < 4; ++i)
+    {
+        digitalHz[i].store (engine.dcoHz (i), std::memory_order_relaxed);
+        digitalAmp[i].store (engine.dcoEnvelope (i), std::memory_order_relaxed);
+    }
     for (int i = 0; i < 8; ++i)
         speeds[i].store (engine.frequency (i / 4, i % 4), std::memory_order_relaxed);
 }
@@ -144,7 +221,21 @@ void Processor::setStateInformation (const void* data, int bytes)
 {
     if (auto xml = getXmlFromBinary (data, bytes))
         if (xml->hasTagName (state.state.getType()))
-            state.replaceState (juce::ValueTree::fromXml (*xml));
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            // Older sessions contain neither a routing parameter nor digital voices.
+            // Fill absent controls explicitly, even after loading a modulated patch.
+            for (auto original : defaults)
+            {
+                const auto id = original.getProperty ("id");
+                if (tree.getChildWithProperty ("id", id).isValid()) continue;
+                auto entry = original.createCopy();
+                if (id.toString() == "routing" || id.toString() == "dco_level")
+                    entry.setProperty ("value", 0.f, nullptr);
+                tree.appendChild (entry, nullptr);
+            }
+            state.replaceState (tree);
+        }
 }
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor (*this); }

@@ -7,9 +7,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure CMake
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64 -DMOTOR_TESTS=ON
       - name: Build VST3
-        run: cmake --build build --config Release
+        run: cmake --build build --config Release --parallel 2
+      - name: Test engine, routing and session recall
+        run: ctest --test-dir build -C Release --output-on-failure
       - name: Upload VST3 Artifact
         uses: actions/upload-artifact@v4
         with:

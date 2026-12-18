@@ -6,6 +6,7 @@
 namespace motor
 {
 juce::String paramID (int layer, int parameter);
+juce::String lfoID (int index, int parameter);
 juce::String displayValue (const Spec&, float);
 
 class Processor final : public juce::AudioProcessor
@@ -36,13 +37,26 @@ public:
     juce::AudioProcessorValueTreeState state;
     float motorHz (int index) const { return speeds[index].load (std::memory_order_relaxed); }
 
+    float dcoEnvelope (int index) const { return digitalAmp[index].load (std::memory_order_relaxed); }
+    float dcoHz (int index) const { return digitalHz[index].load (std::memory_order_relaxed); }
+    static constexpr int historySize = 131;
+    using Trace = std::array<float, historySize>;
+    Trace lfoHistory (int index) const;
+
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
     Patch readPatch() const;
     void handle (const juce::MidiMessage&);
     Engine engine;
     float rate = 48000;
-    std::array<std::array<std::atomic<float>*, count>, 2> values {};
+    std::array<std::array<std::atomic<float>*, count>, 3> values {};
+    std::array<std::array<std::atomic<float>*, lfoCount>, 3> lfoValues {};
+    std::atomic<float>* splitValue;
+    juce::ValueTree defaults;
+    std::array<std::atomic<float>, 4> digitalHz {}, digitalAmp {};
+    std::array<std::array<std::atomic<float>, historySize>, 3> history {};
+    std::atomic<int> historyHead { 0 };
+    float historyClock = 0;
     std::atomic<float> *crossValue, *masterValue;
     std::array<std::atomic<float>, 8> speeds {};
 };

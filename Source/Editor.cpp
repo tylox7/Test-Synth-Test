@@ -8,6 +8,7 @@ namespace
 using namespace juce;
 constexpr int panelWidth = 1120, panelHeight = 742;
 constexpr float tau = MathConstants<float>::twoPi;
+const Colour violet (0xffbca1ff), lime (0xffc7e783);
 const Colour amber (0xffffa456), aqua (0xff61dbd0), white (0xfff0f1ef),
              secondary (0xffa4b1bc), dark (0xff101318), rim (0xff394047);
 
@@ -89,6 +90,24 @@ private:
     std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> attachment;
 };
 
+class Menu final : public ComboBox
+{
+public:
+    Menu (Processor& p, const String& id, Colour accent)
+    {
+        auto* parameter = p.state.getParameter (id);
+        setName (parameter->getName (60));
+        addItemList (parameter->getAllValueStrings(), 1);
+        setColour (backgroundColourId, dark);
+        setColour (outlineColourId, rim);
+        setColour (textColourId, white);
+        setColour (arrowColourId, accent);
+        attachment = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (p.state, id, *this);
+    }
+private:
+    std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> attachment;
+};
+
 class Choice final : public Component
 {
     struct Key final : public Button
@@ -112,6 +131,7 @@ class Choice final : public Component
                 float a = std::sin (tau * t);
                 if (shape == 1) a = 2 * t - 1;
                 if (shape == 2) a = t < .5f ? 1.f : -1.f;
+                if (shape == 4) a = 1 - 4 * std::abs (t - .5f);
                 if (shape == 3) a = .76f * (a + .38f * std::sin (3 * tau * t) + .28f * std::sin (2 * tau * t));
                 if (n == 0) path.startNewSubPath (16, y - a * 6);
                 else path.lineTo (16 + t * 23, y - a * 6);
@@ -129,13 +149,14 @@ public:
             for (int j = 0; j < 4; ++j) buttons[j]->setToggleState (j == int (v), dontSendNotification);
         })
     {
-        const StringArray labels = type == wave ? StringArray { "SINE", "SAW", "SQUARE", "M" }
+        const StringArray labels = type == wave ? StringArray { "SINE", "SAW", "SQUARE", layer == digital ? "TRI" : "M" }
                                                 : StringArray { "LP 24", "BP 12", "HP 12", "AP 12" };
         for (int j = 0; j < 4; ++j)
         {
-            auto* key = buttons.add (new Key (labels[j], colour, type == wave ? j : -1));
+            const int icon = layer == digital && j == 3 ? 4 : j;
+            auto* key = buttons.add (new Key (labels[j], colour, type == wave ? icon : -1));
             key->onClick = [this, j] { attachment.setValueAsCompleteGesture (float (j)); };
-            if (type == wave && j == 3) key->setTooltip ("M  /  Inductive motor");
+            if (layer != digital && type == wave && j == 3) key->setTooltip ("M  /  Inductive motor");
             addAndMakeVisible (key);
         }
         attachment.sendInitialUpdate();
@@ -192,14 +213,42 @@ public:
     {
         setSize (panelWidth, panelHeight);
         setOpaque (true);
-        for (int layer = 0; layer < 2; ++layer)
+        for (auto* page : { &motorPage, &digitalPage })
         {
-            const int x = 34 + layer * 548;
-            const auto colour = layer == 0 ? amber : aqua;
+            addChildComponent (page);
+            page->setBounds (getLocalBounds());
+            page->setInterceptsMouseClicks (false, true);
+        }
+        for (auto* button : { &motors, &modulation })
+        {
+            addAndMakeVisible (button);
+            button->setColour (TextButton::buttonColourId, rim);
+            button->setColour (TextButton::buttonOnColourId, button == &motors ? amber : violet);
+            button->setColour (TextButton::textColourOnId, dark);
+            button->setColour (TextButton::textColourOffId, white);
+        }
+        motors.setBounds (370, 27, 86, 36);
+        modulation.setBounds (461, 27, 108, 36);
+        motors.onClick = [this] { showDigital (false); };
+        modulation.onClick = [this] { showDigital (true); };
+        modulation.setComponentID ("digitalPage");
+        motors.setComponentID ("motorsPage");
+        showDigital (false);
+
+        routing = new Menu (p, "routing", aqua);
+        controls.add (routing);
+        addAndMakeVisible (routing);
+        routing->setBounds (593, 37, 113, 31);
+        routing->onChange = [this] { repaint(); };
+        for (int layer = 0; layer < 3; ++layer)
+        {
+            const int x = layer == 1 ? 582 : 34;
+            auto& page = layer == digital ? digitalPage : motorPage;
+            const auto colour = layer == digital ? violet : layer == 0 ? amber : aqua;
             for (auto type : { wave, mode })
             {
                 auto* selector = controls.add (new Choice (p, layer, type, colour));
-                addAndMakeVisible (selector);
+                page.addAndMakeVisible (selector);
                 if (type == wave) selector->setBounds (x, 266, 504, 37);
                 else selector->setBounds (x + 132, 431, 372, 34);
             }
@@ -210,14 +259,29 @@ public:
                     auto* knob = controls.add (new Dial (p, paramID (layer, param), specs[param],
                                                         name.toUpperCase(), colour, false));
                     knob->setBounds (left, top, w, h);
-                    addAndMakeVisible (knob);
+                    page.addAndMakeVisible (knob);
                 };
-                dial (accel + j, x + 126 * j, 314, 126, 98, specs[accel + j].name);
+                const int index = layer == digital && j < 2 ? noise + j : accel + j;
+                dial (index, x + 126 * j, 314, 126, 98, specs[index].name);
                 dial (drive + j, x + 126 * j, 472, 126, 98, j == 3 ? "Env depth" : specs[drive + j].name);
                 for (int env = 0; env < 2; ++env)
                     dial (filterA + env * 4 + j, x + env * 264 + j * 60, 623, 60, 88,
                           String::charToString ("ADSR"[j]));
             }
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            const int y = 139 + 192 * i;
+            auto addControl = [&] (Component* c, int x, int top, int width, int height)
+            {
+                controls.add (c);
+                digitalPage.addAndMakeVisible (c);
+                c->setBounds (x, y + top, width, height);
+            };
+            addControl (new Menu (p, lfoID (i, shape), lime), 587, 53, 188, 33);
+            addControl (new Menu (p, lfoID (i, destination), lime), 587, 119, 188, 33);
+            addControl (new Dial (p, lfoID (i, speedHz), rateSpec, "RATE", lime, false), 817, 62, 118, 98);
+            addControl (new Dial (p, lfoID (i, amount), amountSpec, "DEPTH", lime, false), 953, 62, 118, 98);
         }
         for (int j = 0; j < 2; ++j)
         {
@@ -241,20 +305,18 @@ public:
         disc (g, centre, 10, white, secondary);
         disc (g, centre, 4, dark, dark);
         label (g, "MotorSynthClone", { 89, 12, 350, 39 }, 33, white, Justification::centredLeft, true);
-        label (g, "8-MOTOR POLYPHONIC SYNTHESIZER", { 91, 50, 335, 20 }, 13, secondary,
+        label (g, "8 MOTORS    /    4 DIGITAL VOICES", { 91, 50, 335, 20 }, 13, secondary,
                Justification::centredLeft, true);
         g.setColour (rim);
         g.drawVerticalLine (722, 21, 70);
         g.drawVerticalLine (913, 21, 70);
-        label (g, "AMPLITUDE", { 452, 16, 240, 21 }, 12, secondary, Justification::centredRight, true);
-        label (g, "VOICE 1", { 487, 39, 80, 24 }, 16, amber, Justification::centredRight, true);
-        label (g, "VOICE 2", { 612, 39, 80, 24 }, 16, aqua, Justification::centredRight, true);
-        g.setColour (secondary);
-        g.drawArrow (Line<float> (581, 51, 612, 51), 1.5f, 9, 6);
-        for (int layer = 0; layer < 2; ++layer)
+        label (g, "MOTOR OUT", { 593, 13, 113, 20 }, 12, secondary, Justification::centredLeft, true);
+        const bool dco = digitalPage.isVisible();
+        if (dco) paintLfos (g);
+        for (int layer = 0; layer < (dco ? 1 : 2); ++layer)
         {
             const int x = 18 + 548 * layer;
-            const auto colour = layer == 0 ? amber : aqua;
+            const auto colour = dco ? violet : layer == 0 ? amber : aqua;
             const Rectangle<int> bounds { x, 92, 536, 632 };
             if (! g.clipRegionIntersects (bounds)) continue;
             g.setColour (Colour (0xff1c2126));
@@ -263,15 +325,18 @@ public:
             g.drawRoundedRectangle (bounds.toFloat(), 10, 1);
             g.setColour (colour);
             g.fillRoundedRectangle (float (x + 18), 109, 5, 16, 1);
-            label (g, layer == 0 ? "VOICE 1" : "VOICE 2", { x + 33, 102, 165, 30 },
+            label (g, dco ? "DIGITAL ENGINE" : layer == 0 ? "VOICE 1" : "VOICE 2", { x + 33, 102, 225, 30 },
                    18, colour, Justification::centredLeft, true);
-            label (g, "MOTOR BANK", { x + 338, 104, 178, 24 }, 13, secondary,
-                   Justification::centredRight, true);
-            for (int j = 0; j < 4; ++j)
-            {
-                const int index = layer * 4 + j;
-                rotor (g, { float (x + 79 + 126 * j), 185 }, angles[index], colour, speeds[index], index);
-            }
+            const bool split = routing->getSelectedItemIndex() == 1;
+            const String output = dco ? "DCO   /   CENTER" : ! split ? "MIXED" : layer == 0 ? "LEFT" : "RIGHT";
+            label (g, output, { x + 338, 104, 178, 24 }, 13, secondary, Justification::centredRight, true);
+            if (dco) paintDigital (g);
+            else
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int index = layer * 4 + j;
+                    rotor (g, { float (x + 79 + 126 * j), 185 }, angles[index], colour, speeds[index], index);
+                }
             g.setColour (rim);
             for (int y : { 420, 579 }) g.drawHorizontalLine (y, float (x + 16), float (x + 520));
             g.drawVerticalLine (x + 268, 593, 705);
@@ -283,11 +348,82 @@ public:
     }
 
 private:
+    void showDigital (bool enabled)
+    {
+        digitalPage.setVisible (enabled);
+        motorPage.setVisible (! enabled);
+        motors.setToggleState (! enabled, dontSendNotification);
+        modulation.setToggleState (enabled, dontSendNotification);
+        repaint();
+    }
+
+    void paintDigital (Graphics& g)
+    {
+        // Four per-note amp envelope meters, taken before the layer fader.
+        for (int i = 0; i < 4; ++i)
+        {
+            const int x = 35 + i * 126;
+            const float hz = processor.dcoHz (i);
+            const float amp = processor.dcoEnvelope (i);
+            g.setColour (dark);
+            g.fillRoundedRectangle (float (x), 140, 122, 111, 6);
+            label (g, "DCO 0" + String (i + 1), { x, 149, 122, 21 }, 13, secondary, Justification::centred, true);
+            label (g, hz > 0 ? String (hz, 1) + " Hz" : "Idle", { x, 175, 122, 29 }, 18,
+                   hz > 0 ? white : secondary);
+            for (int j = 0; j < 16; ++j)
+            {
+                g.setColour (amp * 16 > j ? violet : rim);
+                g.fillRoundedRectangle (float (x + 14 + j * 6), 215, 4, 18, 1);
+            }
+        }
+    }
+
+    void paintLfos (Graphics& g)
+    {
+        g.setColour (Colour (0xff1c2126));
+        g.fillRoundedRectangle (566, 92, 536, 632, 10);
+        g.setColour (rim);
+        g.drawRoundedRectangle (566, 92, 536, 632, 10, 1);
+        label (g, "MODULATION", { 587, 102, 243, 30 }, 18, lime, Justification::centredLeft, true);
+        label (g, "3 ASSIGNABLE LFOs", { 858, 104, 222, 24 }, 13, secondary, Justification::centredRight, true);
+        for (int i = 0; i < 3; ++i)
+        {
+            const int y = 139 + 192 * i;
+            if (! g.clipRegionIntersects ({ 575, y, 520, 180 })) continue;
+            label (g, "LFO 0" + String (i + 1), { 587, y, 178, 24 }, 17, white, Justification::centredLeft, true);
+            label (g, "WAVEFORM", { 587, y + 31, 178, 20 }, 12, secondary, Justification::centredLeft, true);
+            label (g, "DESTINATION", { 587, y + 97, 178, 20 }, 12, secondary, Justification::centredLeft, true);
+            g.setColour (dark);
+            g.fillRoundedRectangle (808, float (y + 1), 272, 48, 4);
+            g.setColour (rim);
+            g.drawHorizontalLine (y + 25, 814, 1074);
+            g.drawHorizontalLine (y - 4, 586, 1080);
+            Path trace;
+            const auto samples = processor.lfoHistory (i);
+            for (int j = 0; j < Processor::historySize; ++j)
+            {
+                const float x = 814 + j * 2.f;
+                const float v = y + 25 - 19 * samples[j];
+                if (j == 0) trace.startNewSubPath (x, v);
+                else trace.lineTo (x, v);
+            }
+            g.setColour (lime);
+            g.strokePath (trace, PathStrokeType (1.6f));
+            const auto point = trace.getCurrentPosition();
+            g.fillEllipse (point.x - 3, point.y - 3, 6, 6);
+        }
+    }
+
     void timerCallback() override
     {
         const auto now = Time::getMillisecondCounterHiRes();
         const float seconds = jlimit (0.f, .08f, float ((now - previous) * .001));
         previous = now;
+        if (digitalPage.isVisible())
+        {
+            for (int i = 0; i < 3; ++i) repaint (806, 139 + 192 * i, 277, 51);
+            repaint (33, 138, 508, 116);
+        }
         for (int j = 0; j < 8; ++j)
         {
             const float hz = processor.motorHz (j);
@@ -296,11 +432,14 @@ private:
             // Compress audio frequencies to readable speeds on a 50 Hz display.
             const float turns = std::min (3.6f, .72f * std::log2 (1 + hz / 95));
             angles[j] = std::fmod (angles[j] + tau * seconds * turns, tau);
-            repaint (44 + (j / 4) * 548 + (j % 4) * 126, 137, 106, 118);
+            if (motorPage.isVisible()) repaint (44 + (j / 4) * 548 + (j % 4) * 126, 137, 106, 118);
         }
     }
 
     Processor& processor;
+    Component motorPage, digitalPage;
+    TextButton motors { "MOTORS" }, modulation { "DCO + LFO" };
+    Menu* routing = nullptr;
     OwnedArray<Component> controls;
     TooltipWindow tips { this, 700 };
     std::array<float, 8> speeds {}, angles {};

@@ -7,7 +7,7 @@ namespace motor
 enum Param
 {
     wave, accel, brake, tune, level, mode, drive, cutoff, resonance, depth,
-    filterA, filterD, filterS, filterR, ampA, ampD, ampS, ampR, count
+    filterA, filterD, filterS, filterR, ampA, ampD, ampS, ampR, noise, fold, count
 };
 
 struct Spec
@@ -37,16 +37,46 @@ inline constexpr std::array<Spec, count> specs {{
     { "ampA", "Amp attack", "ms", 1, 5000, 160, 8 },
     { "ampD", "Amp decay", "ms", 1, 5000, 240, 320 },
     { "ampS", "Amp sustain", "%", 0, 100, 50, 78 },
-    { "ampR", "Amp release", "ms", 1, 8000, 350, 210 }
+    { "ampR", "Amp release", "ms", 1, 8000, 350, 210 },
+    { "noise", "Noise", "%", 0, 100, 50, 0 },
+    { "fold", "Fold", "%", 0, 100, 50, 20 }
 }};
 inline constexpr Spec crossSpec { "cross", "Cross-Mod", "%", 0, 100, 50, 0 };
 inline constexpr Spec masterSpec { "master", "Master", "dB", -60, 6, -12, -6 };
 
+constexpr int digital = 2;
+constexpr bool usesParameter (int layer, int index)
+{
+    return layer == digital ? index != accel && index != brake : index < noise;
+}
+
+enum LfoParam { shape, speedHz, amount, destination, lfoCount };
+inline constexpr Spec rateSpec { "rate", "Rate", "Hz", .01f, 20, 2, 1 };
+inline constexpr Spec amountSpec { "amount", "Depth", "%", -100, 100, 0, 0 };
+
+// Destination order is part of the host preset format. Cutoff spans are octaves.
+struct Target { const char* name; int layer; Param param; float span; };
+inline constexpr Target targets[] {
+    { "Off", -1, count, 0 },
+    { "V1 pitch", 0, tune, 2 }, { "V1 level", 0, level, 100 },
+    { "V1 cutoff", 0, cutoff, 4 }, { "V1 resonance", 0, resonance, 75 },
+    { "V1 drive", 0, drive, 18 },
+    { "V2 pitch", 1, tune, 2 }, { "V2 level", 1, level, 100 },
+    { "V2 cutoff", 1, cutoff, 4 }, { "V2 resonance", 1, resonance, 75 },
+    { "V2 drive", 1, drive, 18 },
+    { "DCO pitch", digital, tune, 2 }, { "DCO level", digital, level, 100 },
+    { "DCO cutoff", digital, cutoff, 4 }, { "DCO resonance", digital, resonance, 75 },
+    { "DCO drive", digital, drive, 18 }, { "DCO noise", digital, noise, 100 },
+    { "DCO fold", digital, fold, 100 }, { "Cross-Mod", -1, count, 100 }
+};
+using LfoSettings = std::array<float, lfoCount>;
 using Bank = std::array<float, count>;
 struct Patch
 {
     Patch();
-    std::array<Bank, 2> banks {};
+    std::array<Bank, 3> banks {};
+    std::array<LfoSettings, 3> lfos {{{ 0, .5f, 0, 0 }, { 1, 2, 0, 0 }, { 0, 5, 0, 0 }}};
+    float split = 1;
     float cross = crossSpec.initial, master = masterSpec.initial;
 };
 
@@ -69,15 +99,44 @@ struct Filter
     float process (float x, float normalisedCutoff, float res, int type);
 };
 
-struct Motor
+struct VoicePath
+{
+    Filter filter;
+    Envelope ampEnv, filterEnv;
+    void start();
+    void stop (const Bank&, float rate);
+    float process (float input, const Bank&, float gain, float rate);
+};
+
+struct Motor : VoicePath
 {
     double phase = 0;
     float speed = 0, hz = 0, drift = 0, driftGoal = 0;
     uint32_t seed = 1;
     int countdown = 0;
-    Filter filter;
-    Envelope ampEnv, filterEnv;
     float tick (float target, const Bank&, float up, float down, float gain, float sampleRate);
+};
+
+struct Dco : VoicePath
+{
+    double phase = 0;
+    uint32_t seed = 1;
+    float hz = 0, previous = 0;
+    float tick (float frequency, const Bank&, float gain, float rate);
+};
+
+struct Lfo
+{
+    double phase = 0;
+    float held = 0, output = 0;
+    uint32_t seed = 1;
+    float tick (const LfoSettings&, float rate);
+};
+
+struct Stereo
+{
+    float left = 0, right = 0;
+    float mono() const { return (left + right) * .5f; }
 };
 
 class Engine
@@ -90,13 +149,17 @@ public:
     void pedal (int channel, bool down);
     void bend (int channel, int wheel);
     void allOff (int channel, bool immediate);
-    float next();
+    Stereo next();
+    float dcoEnvelope (int slot) const { return slots[slot].dco.ampEnv.value; }
+    float dcoHz (int slot) const { return slots[slot].dco.hz; }
+    float lfoValue (int index) const { return lfos[index].output; }
     float frequency (int layer, int slot) const { return slots[slot].motors[layer].hz; }
 
 private:
     struct Slot
     {
         std::array<Motor, 2> motors;
+        Dco dco;
         int channel = 0, note = -1;
         uint64_t age = 0;
         bool held = false, gated = false;
@@ -109,6 +172,10 @@ private:
     std::array<bool, 17> pedals {};
     uint64_t serial = 0;
     Patch current, goal;
-    float rate = 48000, smoothing = 0, dc = 0, dcRate = 0;
+    std::array<Lfo, 3> lfos {};
+    std::array<float, sizeof (targets) / sizeof (Target)> offsets {};
+    Stereo dc;
+    float rate = 48000, smoothing = 0, modSmoothing = 0, dcRate = 0;
+    void modulate (std::array<Bank, 3>&, float& cross);
 };
 }
