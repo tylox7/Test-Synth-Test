@@ -42,6 +42,7 @@ void mechanics()
     for (int rate : { 44100, 48000, 96000 })
     {
         Patch p;
+        p.crosstalkAmount = 0;
         p.banks[0][driftAmount] = p.banks[1][driftAmount] = 0;
         const auto t = MotorTolerances::forIndex (0);
         const float a = calibrated (0, 440);
@@ -103,6 +104,7 @@ void profiles()
     verify (&T::gainTrimDb, -.6f, .6f);
 
     Patch p;
+    p.crosstalkAmount = 0;
     p.unison = true;
     for (auto& bank : p.banks)
     {
@@ -165,7 +167,7 @@ void couplingAndStrobe()
         for (int dst = 0; dst < 4; ++dst)
             for (float amount : { 0.f, .25f, .5f, 1.f })
             {
-                const float expected = src == dst ? -.75f : std::abs (src - dst) == 1 ? .08f * amount : 0;
+                const float expected = src == dst ? -.75f : std::abs (src - dst) == 1 ? .25f * amount : 0;
                 check (std::abs (coupledInput (pickups, dst, amount) - expected) < 1.e-6f,
                        "Adjacent coils, direction or Crosstalk scaling");
             }
@@ -185,8 +187,8 @@ void couplingAndStrobe()
             }
             return std::sqrt (4 * energy / rate);
         };
-        check (std::abs (responseAt (110) - 1) < .002 && std::abs (responseAt (95.4) - .707) < .01
-               && std::abs (responseAt (126.83) - .707) < .01, "Chassis centre and Q");
+        check (responseAt (85) > .95 && responseAt (165) > .7 && responseAt (120) < .4
+               && responseAt (40) < .35 && responseAt (330) < .35, "Dual chassis resonances");
     }
     Patch p;
     p.unison = true;
@@ -209,7 +211,7 @@ void couplingAndStrobe()
 void mechanicalEffects()
 {
     check (Chassis::limit (1, 0) == 0 && Chassis::limit (1, 1) > Chassis::limit (1, .35f)
-           && std::abs (Chassis::limit (-1000, 1)) <= .45f, "Chassis mute, gain and soft limit");
+           && std::abs (Chassis::limit (-1000, 1)) <= .8f, "Chassis mute, gain and soft limit");
 
     for (float rate : { 44100.f, 48000.f, 96000.f })
     {
@@ -220,7 +222,7 @@ void mechanicalEffects()
         {
             const double phase = 6.283185307179586 * 440 * n / rate;
             const float dry = .5f * float (std::sin (phase));
-            const float wet = stage.process (dry, 1);
+            const float wet = stage.process ({ dry, dry }, 1).left;
             if (n < int (rate / 2)) continue;
             power += wet * wet;
             second += wet * std::cos (2 * phase);
@@ -228,11 +230,12 @@ void mechanicalEffects()
         }
         check (std::abs (10 * std::log10 (power * 16 / rate)) < .5, "Distortion RMS compensation");
         check (std::abs (second) > .002 * rate && std::abs (third) > .005 * rate, "Missing harmonics");
-        check (stage.process (.25f, 0) == .25f && stage.process (0, 1) == 0, "Dry bypass or stale tail");
+        check (stage.process ({ .25f, 0 }, 0).left == .25f && stage.process ({}, 1).left == 0, "Dry bypass or stale tail");
     }
 
     // Use two adjacent motors at zero Drift. Vary one effect at a time.
     Patch base;
+    base.split = base.motorStereoWidth = 1;
     base.banks[0][driftAmount] = base.banks[1][driftAmount] = 0;
     base.chassisResonance = base.crosstalkAmount = 0;
     for (int effect = 0; effect < 4; ++effect)
@@ -382,12 +385,65 @@ void sound()
     check (difference > 20, "Voice 1 pre-fader AM");
 }
 
+void motorStereo()
+{
+    Patch patch;
+    check (patch.motorStereoWidth == .75f && patch.split == 0, "Default stereo route");
+    for (int i = 0; i < 8; ++i)
+    {
+        const auto gain = panGains (patch.motorPan[i], patch.motorStereoWidth);
+        check (patch.motorPan[i] == -patch.motorPan[(i + 4) % 8]
+               && std::abs (gain.left * gain.left + gain.right * gain.right - 1) < 1.e-6f, "Balanced equal power");
+        for (float width : { 0.f, 1.f })
+            for (float pan : { -1.f, 1.f })
+            {
+                auto p = patch;
+                p.motorPan[i] = pan;
+                p.motorStereoWidth = width;
+                p.banks[1 - i / 4][level] = p.banks[digital][level] = 0;
+                p.chassisResonance = p.distortion[i / 4] = 1;
+                Engine e;
+                e.prepare (48000, p);
+                for (int n = 0; n < i % 4; ++n)
+                {
+                    e.noteOn (1, 50, 1);
+                    e.allOff (1, true);
+                }
+                e.noteOn (1, 69, 1);
+                double total = 0;
+                for (int n = 0; n < 2400; ++n)
+                {
+                    const auto frame = e.next();
+                    total += std::abs (frame.mono());
+                    check (width == 0 ? frame.left == frame.right : (pan < 0 ? frame.right : frame.left) == 0,
+                           "Motor pan and chassis isolation");
+                }
+                check (total > 1, "Silent motor");
+            }
+    }
+
+    patch.banks[0][driftAmount] = 0;
+    auto pitch = [&] (float coupling, int neighbour)
+    {
+        patch.crosstalkAmount = coupling;
+        Engine e;
+        e.prepare (48000, patch);
+        e.noteOn (1, 69, 1);
+        e.noteOn (1, neighbour, 1);
+        advance (e, 24000);
+        return e.frequency (0, 0);
+    };
+    const float base = pitch (0, 57);
+    check (pitch (1, 57) < base - .2f && pitch (1, 81) > base + .2f, "Signed magnetic attraction");
+}
+
 void routingAndDigital()
 {
     for (int layer = 0; layer < 3; ++layer)
     {
         Patch p;
         for (auto& bank : p.banks) bank[level] = 0;
+        p.split = p.motorStereoWidth = 1;
         p.banks[layer][level] = 80;
         Engine e;
         e.prepare (48000, p);
@@ -492,6 +548,7 @@ void set (Processor& p, const juce::String& id, float value)
 void allocation()
 {
     Patch p;
+    p.crosstalkAmount = 0;
     for (auto& bank : p.banks)
     {
         bank[accel] = 5;
@@ -634,6 +691,23 @@ void rotorEditor()
         param->setValueNotifyingHost (spec.initial);
         ++position;
     }
+    for (int i = 0; i <= 8; ++i)
+    {
+        const auto& spec = i == 8 ? widthSpec : panSpecs[i];
+        auto* param = p.state.getParameter (spec.id);
+        auto* parent = i == 8 ? panel : panel->findChildWithID ("motorBank");
+        auto* dial = dynamic_cast<juce::Slider*> (parent->findChildWithID (spec.id));
+        check (param && param->isAutomatable() && param->getParameterIndex() == 78 + i
+               && dial && dial->isEnabled() && dial->isVisible(), "Stereo automation and control");
+        for (float v : { 0.f, .125f, .5f, .875f, 1.f })
+        {
+            param->setValueNotifyingHost (v);
+            check (std::abs (dial->getValue() - param->convertFrom0to1 (v)) < .0001
+                   && std::abs (param->getValueForText (param->getText (v, 32)) - v) < .0001f, "Pan or width binding");
+        }
+        dial->setValue (spec.initial, juce::sendNotificationSync);
+        check (std::abs (param->getValue() - param->getDefaultValue()) < .0001f, "Stereo reset");
+    }
     auto* selector = panel->findChildWithID ("voiceMode");
     auto* button = dynamic_cast<juce::Button*> (selector->findChildWithID ("unison"));
     check (button != nullptr, "Unison switch");
@@ -734,7 +808,7 @@ void scopeFifo()
 void stateAndMono()
 {
     Processor p, mono;
-    check (p.getParameters().size() == 78, "Host parameter count");
+    check (p.getParameters().size() == 87, "Host parameter count");
     juce::AudioBuffer<float> stereo (2, 512), single (1, 512);
     juce::MidiBuffer events;
     auto buses = mono.getBusesLayout();
@@ -754,6 +828,10 @@ void stateAndMono()
     set (p, "v2_detune", 35);
     set (p, "crosstalkAmount", .625f);
     set (p, "chassisResonance", 1.f);
+    set (p, "routing", 1);
+    set (p, "motor1Pan", -.25f);
+    set (p, "motor8Pan", .75f);
+    set (p, "motorStereoWidth", .5f);
     set (p, "voice1Distortion", .875f);
     set (p, "voice2Distortion", .125f);
     set (p, "lfo3_target", 13);
@@ -764,6 +842,13 @@ void stateAndMono()
     p.getStateInformation (saved);
     auto xml = juce::AudioProcessor::getXmlFromBinary (saved.getData(), int (saved.getSize()));
     auto tree = juce::ValueTree::fromXml (*xml);
+    for (int i = tree.getNumChildren(); --i >= 0;)
+        if (tree.getChild (i).getProperty ("id").toString().startsWith ("motor"))
+            tree.removeChild (i, nullptr);
+    juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), legacy);
+    p.setStateInformation (legacy.getData(), int (legacy.getSize()));
+    check (p.state.getRawParameterValue ("motorStereoWidth")->load() == 1
+           && p.state.getRawParameterValue ("routing")->load() == 1, "Legacy full-width Split");
     for (int i = tree.getNumChildren(); --i >= 0;)
     {
         const auto id = tree.getChild (i).getProperty ("id").toString();
@@ -779,7 +864,7 @@ void stateAndMono()
     auto value = [&] (const char* id) { return p.state.getRawParameterValue (id)->load(); };
     check (value ("crosstalkAmount") == .25f && value ("chassisResonance") == .35f
            && value ("voice1Distortion") == 0 && value ("voice2Distortion") == 0, "Legacy effect defaults");
-    check (value ("v1_cutoff") == 730 && value ("routing") == 0 && value ("dco_level") == 0
+    check (value ("motorStereoWidth") == 0 && value ("v1_cutoff") == 730 && value ("routing") == 0 && value ("dco_level") == 0
            && value ("lfo3_target") == 0 && value ("voiceMode") == 0 && value ("v2_detune") == 12, "Legacy state migration");
     p.reset();
     events.addEvent (juce::MidiMessage::noteOn (1, 60, 1.f), 0);
@@ -789,6 +874,8 @@ void stateAndMono()
     p.setStateInformation (saved.getData(), int (saved.getSize()));
     check (value ("crosstalkAmount") == .625f && value ("chassisResonance") == 1
            && value ("voice1Distortion") == .875f && value ("voice2Distortion") == .125f, "Effect recall");
+    check (value ("motorStereoWidth") == .5f && value ("motor1Pan") == -.25f && value ("motor8Pan") == .75f,
+           "Stereo recall");
     check (value ("lfo3_target") == 13 && value ("lfo3_amount") == -67
            && value ("dco_noise") == 38 && value ("routing") == 1
            && value ("voiceMode") == 1 && value ("v2_detune") == 35, "Digital and unison state recall");
@@ -866,6 +953,7 @@ int main (int argc, char** argv)
         mechanics();
         pickup();
         sound();
+        motorStereo();
         routingAndDigital();
         allocation();
         rotorEditor();

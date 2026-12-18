@@ -65,6 +65,7 @@ float oscillator (int shape, float phase, float dt, float duty = .5f, float skew
 
 Patch::Patch()
 {
+    for (int i = 0; i < 8; ++i) motorPan[i] = panSpecs[i].initial;
     for (auto& bank : banks)
         for (int i = 0; i < count; ++i)
             bank[i] = specs[i].initial;
@@ -212,8 +213,8 @@ void Motor::advanceRotation (float targetHz, const Bank& p, float rate)
     const double delta = std::abs (error) - (target > 0 ? .001 : 0);
     if (delta > 0)
     {
-        // At most 1.4 turns/s: even the fastest ring stays legible at 60 Hz.
-        displayTurns += std::copysign (1.4 * delta / (.2 + delta), error) / rate;
+        // At most 1.15 turns/s: even the fastest ring stays legible at 60 Hz.
+        displayTurns += std::copysign (1.15 * delta / (.2 + delta), error) / rate;
         displayTurns -= std::floor (displayTurns);
     }
     rotor.turns = float (displayTurns);
@@ -236,7 +237,7 @@ float coupledInput (const Pickups& bank, int slot, float crosstalkAmount)
 {
     const float left = slot > 0 ? bank[slot - 1].coil : 0;
     const float right = slot < 3 ? bank[slot + 1].coil : 0;
-    return bank[slot].selected + .08f * crosstalkAmount * (left + right);
+    return bank[slot].selected + .25f * crosstalkAmount * (left + right);
 }
 
 float Motor::filterPickup (float raw, const Bank& p, float gain, float rate)
@@ -245,27 +246,38 @@ float Motor::filterPickup (float raw, const Bank& p, float gain, float rate)
     return gainTrim * process (raw, p, gain, rate);
 }
 
-void Chassis::prepare (float rate)
+Stereo panGains (float position, float width)
 {
-    bands = {};
-    g = std::tan (pi * 110 / rate);
+    const float pan = std::clamp (position * width, -1.f, 1.f);
+    return { std::sqrt (.5f * (1 - pan)), std::sqrt (.5f * (1 + pan)) };
 }
 
-float Chassis::tick (int bank, float excitation)
+void Chassis::prepare (float rate)
 {
-    return bands[bank].process (excitation, g, 1.f / 3.5f, 1);
+    low = {};
+    high = {};
+    g85 = std::tan (pi * 85 / rate);
+    g165 = std::tan (pi * 165 / rate);
+}
+
+float Chassis::tick (int channel, float excitation)
+{
+    const float bass = low[channel].process (excitation, g85, 1.f / 4.f, 1);
+    const float knock = high[channel].process (excitation, g165, 1.f / 3.5f, 1);
+    return bass + .72f * knock;
 }
 
 float Chassis::limit (float resonance, float amount)
 {
-    // Match the original small-signal level at 35%, then soften stacked impulses.
-    constexpr float ceiling = .45f;
-    return ceiling * std::tanh (resonance * amount * (.18f / (.35f * ceiling)));
+    // More torque in the upper half of the knob, with headroom for Unison.
+    const float gain = amount * (1.25f + 1.75f * amount);
+    return .8f * std::tanh (resonance * gain / .8f);
 }
 
 void AnalogDistortion::prepare (float rate)
 {
-    const float g = std::tan (pi * std::min (6500.f / rate, .45f));
+    emphasisG = std::tan (pi * 220 / rate);
+    const float g = std::tan (pi * std::min (5200.f / rate, .45f));
     toneCoeff = g / (1 + g);
     powerCoeff = -std::expm1 (-1.f / (.045f * rate));
     reset();
@@ -273,31 +285,51 @@ void AnalogDistortion::prepare (float rate)
 
 void AnalogDistortion::reset()
 {
-    tone = dryPower = wetPower = 0;
+    channels = {};
+    dryPower = wetPower = 0;
 }
 
-float AnalogDistortion::process (float input, float amount)
+Stereo AnalogDistortion::process (Stereo input, float amount)
 {
     if (amount == 0)
     {
         reset();
         return input;
     }
-    const float drive = 1 + 5 * amount;
-    const float bias = .22f * amount;
-    const float clipped = std::tanh (input * drive + bias) - std::tanh (bias);
 
-    // Compare mean-square levels before the treble roll-off. Limit make-up
-    // gain so tails and unusually hot chords cannot cause runaway boosts.
-    dryPower += powerCoeff * (input * input - dryPower);
-    wetPower += powerCoeff * (clipped * clipped - wetPower);
-    const float trim = std::sqrt (std::clamp (dryPower / (wetPower + 1.e-12f), .02f, 4.f));
-
-    // One TPT low-pass pole at 6.5 kHz on the wet signal only.
-    const float step = toneCoeff * (clipped - tone);
-    const float filtered = tone + step;
-    tone = filtered + step;
-    return input + amount * (trim * filtered - input);
+    const float drive = 1 + 4 * amount, bias = .15f * amount;
+    const float offset = std::tanh (bias);
+    const float plateBias = .2f * amount, plateOffset = std::tanh (plateBias);
+    auto shape = [=] (float x)
+    {
+        const float tube = std::tanh (drive * x + bias) - offset;
+        const float rectified = tube + .11f * amount * tube * tube;
+        const float plate = (1 + 1.4f * amount) * rectified + plateBias;
+        const float hard = std::clamp (plate, -1.08f, .94f);
+        return .65f * (hard - plateBias) + .35f * (std::tanh (plate) - plateOffset);
+    };
+    auto run = [&] (Channel& channel, float x)
+    {
+        // A unity-peak BP in parallel adds 6 dB at 220 Hz at full drive.
+        const float mid = channel.emphasis.process (x, emphasisG, 1.1f, 1);
+        const float hot = x + .9952623f * amount * mid;
+        // Evaluate both stages at 2x and average the two half-steps.
+        const float wet = .5f * (shape (.5f * (channel.previous + hot)) + shape (hot));
+        channel.previous = hot;
+        const float step = toneCoeff * (wet - channel.tone);
+        const float filtered = channel.tone + step;
+        channel.tone = filtered + step;
+        return filtered;
+    };
+    const Stereo wet { run (channels[0], input.left), run (channels[1], input.right) };
+    // One power follower for the pair keeps stereo placement stable. Bound
+    // make-up gain so that quiet harmonics and release tails stay quiet.
+    auto power = [] (Stereo x) { return x.left * x.left + x.right * x.right; };
+    dryPower += powerCoeff * (power (input) - dryPower);
+    wetPower += powerCoeff * (power (wet) - wetPower);
+    const float trim = std::sqrt (std::clamp (dryPower / (wetPower + 1.e-12f), .0004f, 4.f));
+    return { input.left + amount * (trim * wet.left - input.left),
+             input.right + amount * (trim * wet.right - input.right) };
 }
 
 void VoicePath::start()
@@ -368,7 +400,7 @@ void Engine::prepare (float sampleRate, const Patch& p)
     rate = sampleRate;
     current = goal = p;
     smoothing = coefficient (15, rate);
-    chassis.prepare (rate);
+    for (auto& body : chassis) body.prepare (rate);
     for (auto& stage : saturation) stage.prepare (rate);
     motorMix = {};
     dcRate = -std::expm1 (-2 * pi * 6 / rate);
@@ -559,7 +591,7 @@ void Engine::allOff (int channel, bool immediate)
     if (immediate)
     {
         dc = {};
-        chassis.bands = {};
+        for (auto& body : chassis) body.prepare (rate);
         for (auto& stage : saturation) stage.reset();
     }
     if (current.unison && ! slots[0].gated) restoreKeys();
@@ -603,6 +635,8 @@ Stereo Engine::next()
         smooth (value, target);
         if (std::abs (value - target) < .00001f) value = target;
     };
+    smoothAmount (current.motorStereoWidth, goal.motorStereoWidth);
+    for (int i = 0; i < 8; ++i) smoothAmount (current.motorPan[i], goal.motorPan[i]);
     smoothAmount (current.crosstalkAmount, goal.crosstalkAmount);
     smoothAmount (current.chassisResonance, goal.chassisResonance);
     for (int i = 0; i < 2; ++i) smoothAmount (current.distortion[i], goal.distortion[i]);
@@ -618,7 +652,8 @@ Stereo Engine::next()
     auto banks = current.banks;
     float cross = current.cross;
     modulate (banks, cross);
-    float sum[3] {}, modulator[4] {};
+    Stereo output;
+    float modulator[4] {};
     for (int i = 0; i < 3; ++i)
     {
         const auto& p = banks[i];
@@ -629,7 +664,13 @@ Stereo Engine::next()
         const float spread[] { 1 / outer, 1 / inner, inner, outer };
         const float push = std::exp2 (p[drive] / 6.0206f);
         Pickups pickups {};
-        float torque = 0;
+        Stereo bus, torque;
+        std::array<Stereo, 4> gains {};
+        // Snapshot all shafts before the first update, avoiding order-dependent pulling.
+        std::array<float, 4> shafts {};
+        if (i != digital)
+            for (int n = 0; n < 4; ++n)
+                shafts[n] = float (slots[n].motors[i].currentRPM / 60);
         for (int n = 0; n < 4; ++n)
         {
             auto& s = slots[n];
@@ -638,15 +679,34 @@ Stereo Engine::next()
             if (i == digital)
             {
                 if (s.dco.ampEnv.stage != Envelope::idle)
-                    sum[i] += s.dco.tick (pitch, p, push, rate) * s.gain * p[level] * .01f;
+                {
+                    const float dco = s.dco.tick (pitch, p, push, rate) * s.gain * p[level] * .01f;
+                    output.left += dco;
+                    output.right += dco;
+                }
                 continue;
             }
             auto& m = s.motors[i];
             if (! s.gated && m.currentRPM == 0 && m.ampEnv.stage == Envelope::idle) continue;
             const double previousRPM = m.currentRPM;
-            pickups[n] = m.generate (s.gated ? pitch : 0, p, rate);
+            const float pan = current.motorPan[4 * i + n];
+            const float splitPan = i == 0 ? -1.f : 1.f;
+            gains[n] = panGains (pan + current.split * (splitPan - pan), current.motorStereoWidth);
+
+            // Bounded attraction toward immediate neighbours only. Weight very
+            // slow shafts down so a stopping motor cannot bend a held note.
+            const float reference = pitch * m.pitchRatio;
+            auto pull = [&] (float hz)
+            {
+                return hz / (hz + 12) * (hz - reference) / (hz + reference + .001f);
+            };
+            const float attraction = (n > 0 ? pull (shafts[n - 1]) : 0)
+                                   + (n < 3 ? pull (shafts[n + 1]) : 0);
+            const float target = pitch * (1 + .003f * current.crosstalkAmount * attraction);
+            pickups[n] = m.generate (s.gated ? target : 0, p, rate);
             const float accelerationSpike = std::max (0.f, float (m.currentRPM - previousRPM));
-            torque += accelerationSpike * s.gain;
+            torque.left += accelerationSpike * s.gain * gains[n].left;
+            torque.right += accelerationSpike * s.gain * gains[n].right;
         }
         if (i == digital) continue;
 
@@ -658,13 +718,19 @@ Stereo Engine::next()
             float value = s.motors[i].filterPickup (input, p, push, rate);
             if (i == 0) modulator[n] = std::tanh (value);
             else value *= 1 + cross * .01f * modulator[n];
-            sum[i] += value * s.gain;
+            bus.left += value * s.gain * gains[n].left;
+            bus.right += value * s.gain * gains[n].right;
         }
-        // Normalise the per-sample RPM delta to real time and limit stacked attacks.
-        const float body = chassis.tick (i, std::tanh (torque * rate / 4000000.f));
-        // One post-filter saturator per motor bank, before Level and the chassis return.
-        motorMix[i] = saturation[i].process (sum[i], current.distortion[i]) * p[level] * .01f;
-        sum[i] = motorMix[i] + Chassis::limit (body, current.chassisResonance) * p[level] * .01f;
+        const auto wet = saturation[i].process (bus, current.distortion[i]);
+        const float volume = p[level] * .01f;
+        motorMix[i] = wet.mono() * volume;
+        auto body = [&] (int side, float delta)
+        {
+            const float force = std::tanh (delta * rate / 3200000.f);
+            return Chassis::limit (chassis[i].tick (side, force), current.chassisResonance);
+        };
+        output.left += (wet.left + body (0, torque.left)) * volume;
+        output.right += (wet.right + body (1, torque.right)) * volume;
     }
 
     const float gain = .28f * std::exp2 (current.master / 6.0206f);
@@ -673,8 +739,6 @@ Stereo Engine::next()
         bias += dcRate * (x - bias);
         return std::tanh (gain * (x - bias));
     };
-    const float bleed = 1 - current.split;
-    return { render (sum[0] + bleed * sum[1] + sum[digital], dc.left),
-             render (sum[1] + bleed * sum[0] + sum[digital], dc.right) };
+    return { render (output.left, dc.left), render (output.right, dc.right) };
 }
 }

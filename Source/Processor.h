@@ -68,7 +68,8 @@ private:
     std::atomic<int> historyHead { 0 };
     float historyClock = 0;
     std::atomic<float> *crossValue, *masterValue;
-    std::atomic<float> *crosstalkValue, *chassisValue;
+    std::atomic<float> *crosstalkValue, *chassisValue, *widthValue;
+    std::array<std::atomic<float>*, 8> panValues {};
     std::array<std::atomic<float>*, 2> distortionValues {};
     static_assert (std::atomic<RotorState>::is_always_lock_free);
     std::array<std::atomic<RotorState>, 8> rotors {};

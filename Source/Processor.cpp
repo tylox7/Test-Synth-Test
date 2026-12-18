@@ -17,6 +17,8 @@ juce::String lfoID (int index, int parameter)
 juce::String displayValue (const Spec& spec, float v)
 {
     const juce::String unit (spec.unit);
+    if (unit == "pan")
+        return std::abs (v) < .0005f ? "C" : juce::String (v < 0 ? "L " : "R ") + juce::String (std::abs (v) * 100, 1) + "%";
     if (unit == "%" && spec.high == 1) return juce::String (v * 100, 1) + "%";
     if (unit == "Hz" && spec.low < 1) return juce::String (v, 2) + " Hz";
     if (unit == "Hz" && v >= 1000) return juce::String (v * .001f, 2) + " kHz";
@@ -33,7 +35,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
         const juce::String unit (spec.unit);
         const bool fraction = unit == "%" && spec.high == 1;
         const bool fine = unit == "st" || unit == "oct" || (unit == "Hz" && spec.low < 1);
-        const float interval = fraction ? 0.f : fine ? .01f : unit == "dB" ? .1f : 1.f;
+        const float interval = (fraction || unit == "pan") ? 0.f : fine ? .01f : unit == "dB" ? .1f : 1.f;
         juce::NormalisableRange<float> range (spec.low, spec.high, interval);
         range.setSkewForCentre (spec.centre);
         auto attr = juce::AudioParameterFloatAttributes()
@@ -41,6 +43,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
             .withValueFromStringFunction ([unit, fraction] (const juce::String& input)
             {
                 auto s = input.trim().toLowerCase();
+                if (unit == "pan")
+                {
+                    const float percent = s.retainCharacters ("0123456789.-").getFloatValue();
+                    return .01f * (s.contains ("l") ? -std::abs (percent) : percent);
+                }
                 if (fraction) return s.getFloatValue() * .01f;
                 const bool kilo = (unit == "Hz" && s.contains ("k"))
                                || (unit == "ms" && s.endsWith ("s") && ! s.endsWith ("ms"));
@@ -76,7 +83,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
         add (spec.id, spec.name, spec, spec.initial);
     addLayer (digital);
     result.add (std::make_unique<juce::AudioParameterChoice> (
-        juce::ParameterID { "routing", 1 }, "Motor routing", juce::StringArray { "Mixed", "Split L / R" }, 1));
+        juce::ParameterID { "routing", 1 }, "Motor routing", juce::StringArray { "Stereo", "Split L / R" }, 0));
     juce::StringArray names;
     for (const auto& t : targets) names.add (t.name);
     for (int i = 0; i < 3; ++i)
@@ -100,6 +107,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
                  specs[j], patch.banks[i][j]);
     for (auto spec : { crosstalkSpec, chassisSpec, distortionSpecs[0], distortionSpecs[1] })
         add (spec.id, spec.name, spec, spec.initial);
+    for (auto spec : panSpecs)
+        add (spec.id, spec.name, spec, spec.initial);
+    add (widthSpec.id, widthSpec.name, widthSpec, widthSpec.initial);
     return result;
 }
 
@@ -116,6 +126,8 @@ Processor::Processor()
             lfoValues[i][j] = state.getRawParameterValue (lfoID (i, j));
     }
     modeValue = state.getRawParameterValue ("voiceMode");
+    widthValue = state.getRawParameterValue (widthSpec.id);
+    for (int i = 0; i < 8; ++i) panValues[i] = state.getRawParameterValue (panSpecs[i].id);
     splitValue = state.getRawParameterValue ("routing");
     crossValue = state.getRawParameterValue (crossSpec.id);
     masterValue = state.getRawParameterValue (masterSpec.id);
@@ -137,6 +149,8 @@ Patch Processor::readPatch() const
             p.lfos[i][j] = lfoValues[i][j]->load();
     }
     p.unison = modeValue->load() >= .5f;
+    p.motorStereoWidth = widthValue->load();
+    for (int i = 0; i < 8; ++i) p.motorPan[i] = panValues[i]->load();
     p.split = splitValue->load();
     p.cross = crossValue->load();
     p.master = masterValue->load();
@@ -282,6 +296,9 @@ void Processor::setStateInformation (const void* data, int bytes)
                 auto entry = original.createCopy();
                 if (id.toString() == "routing" || id.toString() == "dco_level")
                     entry.setProperty ("value", 0.f, nullptr);
+                // Preserve the old Mixed (mono) and hard Split placements.
+                if (id.toString() == widthSpec.id)
+                    entry.setProperty ("value", tree.getChildWithProperty ("id", "routing").getProperty ("value", 0.f), nullptr);
                 tree.appendChild (entry, nullptr);
             }
             state.replaceState (tree);

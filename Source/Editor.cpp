@@ -8,33 +8,57 @@ namespace
 using namespace juce;
 constexpr int panelWidth = 1120, panelHeight = 864, scopeHeight = 122;
 constexpr float tau = MathConstants<float>::twoPi;
-const Colour cyan (0xff00f3ff), pink (0xffff0055), amber (0xffffb800),
-             white (0xffedf3ff), secondary (0xffa6b1c7), dark (0xff0a0b10),
-             rim (0xff30374a), surface (0xff131620);
+const Colour brass (0xffffc568), copper (0xffff995f), amber (0xffe6a145),
+             white (0xffffefd0), secondary (0xffd4b994), dark (0xff151311),
+             rim (0xff705438), surface (0xff2c241d), phosphor (0xff48ff8a),
+             glass (0xff07120b);
 
-void etched (Graphics& g, Rectangle<float> r, Colour ink)
+void disc (Graphics&, Point<float>, float, Colour, Colour);
+
+void frame (Graphics& g, Rectangle<float> r, Colour ink)
 {
-    const float x = r.getX(), y = r.getY(), w = r.getWidth(), h = r.getHeight();
-    Path border;
-    border.startNewSubPath (x, y + 10);
-    border.lineTo (x + 10, y);
-    border.lineTo (x + w, y);
-    border.lineTo (x + w, y + h - 10);
-    border.lineTo (x + w - 10, y + h);
-    border.lineTo (x, y + h);
-    border.closeSubPath();
-    g.setGradientFill (ColourGradient (surface.interpolatedWith (ink, .045f), x, y,
-                                        Colour (0xff0f111a), x, y + h, false));
-    g.fillPath (border);
-    g.setColour (ink.withAlpha (.06f));
-    g.strokePath (border, PathStrokeType (4));
-    g.setColour (ink.withAlpha (.48f));
-    g.strokePath (border, PathStrokeType (1));
-    g.setColour (ink);
-    g.fillRect (x + 11, y - 1, 76.f, 2.f);
-    const int marks = w < 300 ? 2 : 4;
-    for (int i = 0; i < marks; ++i)
-        g.drawLine (x + w - 21 - 6 * i, y + h - 4, x + w - 17 - 6 * i, y + h - 10, 2);
+    const float x = r.getX(), y = r.getY(), bottom = r.getBottom();
+    g.setColour (Colours::black);
+    g.fillRoundedRectangle (r.expanded (2), 9);
+    ColourGradient metal (Colour (0xffd1a86b), x, y, Colour (0xff855f36), x, bottom, false);
+    metal.addColour (.04, rim);
+    metal.addColour (.62, Colour (0xff392b1e));
+    metal.addColour (.94, Colour (0xffb18a57));
+    g.setGradientFill (metal);
+    g.fillRoundedRectangle (r, 8);
+    ColourGradient face (Colour (0xff403329), x, y, dark, x, bottom, false);
+    face.addColour (.08, surface);
+    face.addColour (.55, Colour (0xff1c1916));
+    g.setGradientFill (face);
+    g.fillRoundedRectangle (r.reduced (2), 6);
+    static const Image grain = []
+    {
+        Image tile (Image::RGB, 128, 128, false);
+        Random rng (7919);
+        for (int row = 0; row < tile.getHeight(); ++row)
+        {
+            const int brush = rng.nextInt (24);
+            for (int col = 0; col < tile.getWidth(); ++col)
+            {
+                const auto v = uint8 (brush + rng.nextInt (100));
+                tile.setPixelAt (col, row, Colour (v, v, v));
+            }
+        }
+        return tile;
+    }();
+    g.setTiledImageFill (grain, 0, 0, .09f);
+    g.fillRoundedRectangle (r.reduced (2), 6);
+    g.setColour (ink.withAlpha (.24f));
+    g.drawRoundedRectangle (r.reduced (4), 5, 1);
+    for (float cx : { x + 10, r.getRight() - 10 })
+        for (float cy : { y + 10, bottom - 10 })
+        {
+            disc (g, { cx, cy }, 4.3f, Colours::black, rim);
+            disc (g, { cx, cy }, 3.3f, Colour (0xfff4d491), Colour (0xff634322));
+            g.setColour (dark);
+            const float dy = cx < r.getCentreX() ? -1.6f : 1.6f;
+            g.drawLine (cx - 2, cy - dy, cx + 2, cy + dy, 1.3f);
+        }
 }
 
 void label (Graphics& g, String text, Rectangle<int> area, float size, Colour colour,
@@ -42,8 +66,14 @@ void label (Graphics& g, String text, Rectangle<int> area, float size, Colour co
 {
     g.setColour (colour);
     auto font = Font (FontOptions (size, bold ? Font::bold : Font::plain));
-    if (! bold) font.setTypefaceName (Font::getDefaultMonospacedFontName());
+    font.setTypefaceName (bold ? Font::getDefaultSerifFontName() : Font::getDefaultMonospacedFontName());
     g.setFont (font.withExtraKerningFactor (bold ? .035f : .005f));
+    if (bold)
+    {
+        g.setColour (Colours::black.withAlpha (.86f));
+        g.drawFittedText (text, area.translated (0, 1), alignment, 1, .8f);
+        g.setColour (colour);
+    }
     g.drawFittedText (text, area, alignment, 1, .8f);
 }
 
@@ -66,7 +96,7 @@ void disc (Graphics& g, Point<float> c, float r, Colour top, Colour bottom)
     g.fillEllipse (c.x - r, c.y - r, r * 2, r * 2);
 }
 
-void neon (Graphics& g, const Path& path, Colour ink, float width)
+void glow (Graphics& g, const Path& path, Colour ink, float width)
 {
     for (auto grow : { 7.f, 3.f, 0.f })
     {
@@ -78,15 +108,19 @@ void neon (Graphics& g, const Path& path, Colour ink, float width)
 void keyFace (Graphics& g, Rectangle<int> bounds, Colour accent, bool on, bool over)
 {
     auto r = bounds.toFloat().reduced (1.5f);
-    g.setColour (on ? accent.withAlpha (.15f) : over ? rim : Colour (0xff191e2b));
-    g.fillRect (r);
+    g.setColour (Colours::black);
+    g.fillRoundedRectangle (r.translated (0, 1), 4);
+    g.setGradientFill (ColourGradient (on ? Colour (0xff563717) : Colour (0xff494039), 0, r.getY(),
+                                       on ? Colour (0xff33200d) : dark, 0, r.getBottom(), false));
+    g.fillRoundedRectangle (r, 4);
     g.setColour (on ? accent : over ? secondary : rim);
-    g.drawRect (r, 1);
+    g.drawRoundedRectangle (r, 4, 1);
     if (on)
     {
-        g.fillRect (r.getX(), r.getBottom() - 2, r.getWidth(), 2.f);
-        g.setColour (accent.withAlpha (.15f));
-        g.fillRect (r.getX(), r.getBottom() - 4, r.getWidth(), 4.f);
+        g.setColour (amber.withAlpha (.33f));
+        g.fillRoundedRectangle (r.getCentreX() - 14, r.getBottom() - 5, 28, 4, 2);
+        g.setColour (brass);
+        g.fillRoundedRectangle (r.getCentreX() - 10, r.getBottom() - 4, 20, 2, 1);
     }
 }
 
@@ -132,30 +166,37 @@ public:
         const int x = mini ? 44 : wide ? 67 : 0;
         const auto alignment = x > 0 ? Justification::centredLeft : Justification::centred;
         label (g, caption, { x, x > 0 ? getHeight() / 2 - 18 : 0, getWidth() - x, 18 },
-               mini ? 12 : 13, secondary, alignment, true);
+               mini || getHeight() == 88 ? 13 : 14, amber, alignment, true);
         label (g, displayValue (spec, float (getValue())),
                { x, x > 0 ? getHeight() / 2 : getHeight() - 18, getWidth() - x, 18 },
                wide ? 17.f : 14.f, white, alignment);
-        Path lit, dim;
+        // Engraved scale around the knurled brass ferrule.
+        const int divisions = mini ? 8 : 20;
         const float origin = spec.low == -spec.high ? 0 : start;
-        const int steps = mini ? 15 : 25;
-        for (int i = 0; i < steps; ++i)
+        for (int i = 0; i <= divisions; ++i)
         {
-            const float a = jmap ((i + .5f) / steps, start, end);
-            auto& path = a >= std::min (origin, theta) && a <= std::max (origin, theta) ? lit : dim;
-            path.startNewSubPath (polar (c, r - 2, a));
-            path.lineTo (polar (c, r + 1, a));
+            const float a = jmap (float (i) / divisions, start, end);
+            const bool major = i % (divisions / 4) == 0;
+            g.setColour (a >= std::min (origin, theta) && a <= std::max (origin, theta) ? ink : secondary.withAlpha (.6f));
+            g.drawLine ({ polar (c, r - (major ? 3 : 1), a), polar (c, r + 1, a) }, major ? 1.6f : 1.f);
         }
-        g.setColour (Colour (0xff384256));
-        g.strokePath (dim, PathStrokeType (2));
-        neon (g, lit, ink, 2.1f);
-        disc (g, c, r - 4, Colour (0xff515a70), Colour (0xff090b12));
-        disc (g, c, r - 5, Colour (0xff252c3d), Colour (0xff10131c));
-        arc (g, c, r - 7, -1.25f, 1.25f, 1, white.withAlpha (.09f));
-        Path pointer;
-        pointer.startNewSubPath (polar (c, r * .28f, theta));
-        pointer.lineTo (polar (c, r - 5, theta));
-        neon (g, pointer, ink, 2);
+        const float radius = r - 4;
+        disc (g, c.translated (1, 2), radius + 1, dark, Colours::black);
+        disc (g, c, radius, Colour (0xffffdc90), Colour (0xff754319));
+        const int count = mini ? 24 : 48;
+        g.setColour (dark.withAlpha (.55f));
+        for (int i = 0; i < count; ++i)
+        {
+            const float a = tau * i / count;
+            g.drawLine ({ polar (c, radius - 3, a), polar (c, radius - .5f, a) }, 1);
+        }
+        disc (g, c, radius - 2, Colour (0xff72552d), Colour (0xffe9b363));
+        disc (g, c, radius - 3, Colour (0xff534a41), Colour (0xff080706));
+        disc (g, c, radius - 5, Colour (0xff332e28), Colour (0xff161411));
+        arc (g, c, radius - 5, -1.4f, .65f, 1, white.withAlpha (.20f));
+        g.setColour (white);
+        g.drawLine ({ polar (c, radius * .19f, theta), polar (c, radius - 2, theta) }, mini ? 1.8f : 2.3f);
+        disc (g, polar (c, radius - 2, theta), 1.5f, white, ink);
     }
 
     void mouseEnter (const MouseEvent& e) override { Slider::mouseEnter (e); repaint(); }
@@ -265,38 +306,40 @@ private:
     ParameterAttachment attachment;
 };
 
-void rotor (Graphics& g, Point<float> c, float angle, Colour colour, float hz, int index)
+void rotor (Graphics& g, Point<float> c, float angle, Colour colour, float hz)
 {
     const bool running = hz > .1f;
-    const auto ink = running ? colour : colour.withMultipliedSaturation (.48f).darker (1.5f);
-    disc (g, c, 47, ink.withAlpha (.44f), rim);
-    disc (g, c, 46, Colour (0xff06080e), dark);
-    Path tracks, marks;
-    for (int band = 0; band < 3; ++band)
+    const Colour lamp (0xffff9e2c), red (0xffff3b1f);
+    const float light = running ? .94f + .06f * std::cos (angle * 8) : .43f;
+    disc (g, c, 47, rim, secondary);
+    disc (g, c, 46, Colours::black, Colour (0xff30170c));
+    // One optical mask per shaft. All four tracks advance against the same
+    // strobe reference, with alternate tracks offset by half a tooth.
+    Path mask;
+    constexpr int teeth[] { 8, 12, 16, 24 };
+    for (int band = 0; band < 4; ++band)
     {
-        const int ratio = 1 << band;
-        const int segments = 16 / ratio;
-        const float r = 40 - 10.f * band;
-        const float step = tau / segments;
-        for (int n = 0; n < segments; ++n)
+        const float r = 20 + 8.f * band;
+        const float step = tau / teeth[band];
+        for (int n = 0; n < teeth[band]; ++n)
         {
-            const float a = angle * ratio + n * step;
-            // A short index segment distinguishes the first sector of each band.
-            tracks.addCentredArc (c.x, c.y, r, r, 0, a, a + step * (n == 0 ? .27f : .60f), true);
-            marks.startNewSubPath (polar (c, r - 3, a));
-            marks.lineTo (polar (c, r + 3, a));
+            const float a = angle + (n + .5f * (band % 2)) * step;
+            mask.addPieSegment (c.x - r, c.y - r, 2 * r, 2 * r, a, a + step * .5f, (r - 7.7f) / r);
         }
     }
-    g.setColour (ink.withAlpha (.12f));
-    g.strokePath (tracks, PathStrokeType (10));
-    g.setColour (ink);
-    g.strokePath (tracks, PathStrokeType (6));
-    g.setColour (white.withAlpha (running ? .7f : .15f));
-    g.strokePath (marks, PathStrokeType (1.5f));
-    disc (g, c, 14, rim, surface);
-    disc (g, c, 13, dark, surface);
-    label (g, "0" + String (index + 1), { int (c.x) - 14, int (c.y) - 10, 28, 20 },
-           13, running ? white : secondary, Justification::centred, true);
+    ColourGradient backlight (lamp.withAlpha (light), c.x, c.y, red.withAlpha (light), c.x, c.y + 45, true);
+    backlight.addColour (.67, lamp.withAlpha (light));
+    g.setGradientFill (backlight);
+    g.fillPath (mask);
+    g.setColour (lamp.withAlpha (running ? .13f : .035f));
+    g.strokePath (mask, PathStrokeType (2));
+    arc (g, c, 45, -1.2f, 1.2f, 2, Colours::black.withAlpha (.65f));
+    disc (g, c, 12, white, rim);
+    disc (g, c, 10, Colour (0xff58432d), Colour (0xffedb35e));
+    disc (g, c, 8, Colour (0xffe0dbca), Colour (0xff544f46));
+    disc (g, c, 5.5f, dark, Colour (0xff655444));
+    g.setColour (brass);
+    g.drawLine ({ polar (c, -4, angle), polar (c, 4, angle) }, 1.6f);
     label (g, running ? String (hz, 1) + " Hz" : "0.0 Hz",
            { int (c.x) - 60, int (c.y) + 49, 120, 19 }, 14, running ? colour.interpolatedWith (white, .23f) : secondary);
 }
@@ -329,9 +372,9 @@ public:
     void paint (Graphics& g) override
     {
         const auto ink = colours[source];
-        etched (g, getLocalBounds().toFloat().reduced (2), ink);
+        frame (g, getLocalBounds().toFloat().reduced (2), ink);
         label (g, "OSCILLOSCOPE", { 18, 10, 205, 27 }, 17, white, Justification::centredLeft, true);
-        g.setColour (ink);
+        g.setColour (phosphor);
         g.fillEllipse (222, 21, 6, 6);
         label (g, "LIVE", { 233, 12, 44, 24 }, 13, ink, Justification::centredLeft, true);
 
@@ -349,18 +392,23 @@ public:
                { 155, 78, 119, 26 }, 14, ink, Justification::centredRight);
 
         const Rectangle<int> bounds (298, 11, getWidth() - 316, 94);
-        g.setColour (dark);
-        g.fillRect (bounds);
-        g.setColour (ink.withAlpha (.26f));
-        g.drawRect (bounds);
-        g.reduceClipRegion (bounds);
+        const auto screen = bounds.toFloat();
+        g.setColour (rim);
+        g.fillRoundedRectangle (screen.expanded (3), 17);
+        g.setColour (Colours::black);
+        g.fillRoundedRectangle (screen.expanded (2), 16);
+        Path bezel;
+        bezel.addRoundedRectangle (screen, 15);
+        g.reduceClipRegion (bezel);
+        g.fillAll (glass);
+        const auto beam = phosphor;
         const int centre = bounds.getCentreY();
         for (int j = 1; j < 16; ++j)
         {
             const int x = bounds.getX() + j * bounds.getWidth() / 16;
-            g.setColour (ink.withAlpha (.11f));
+            g.setColour (beam.withAlpha (.11f));
             g.drawVerticalLine (x, 11, 105);
-            g.setColour (secondary.withAlpha (.45f));
+            g.setColour (beam.withAlpha (.35f));
             for (int y : { centre - 23, centre, centre + 23 })
             {
                 g.drawVerticalLine (x, float (y - 3), float (y + 4));
@@ -369,7 +417,7 @@ public:
         }
         for (int y : { centre - 23, centre, centre + 23 })
         {
-            g.setColour (ink.withAlpha (y == centre ? .25f : .12f));
+            g.setColour (beam.withAlpha (y == centre ? .25f : .12f));
             g.drawHorizontalLine (y, float (bounds.getX()), float (bounds.getRight()));
         }
         Path trace;
@@ -378,13 +426,25 @@ public:
         for (int n = 0; n < length; n += stride)
         {
             const float x = bounds.getX() + n * float (bounds.getWidth() - 1) / (length - 1);
-            const float y = centre - sample (start + n) * scale;
+            const float u = 2.f * n / (length - 1) - 1;
+            const float y = centre - sample (start + n) * scale * (1 - .07f * u * u);
             if (n == 0) trace.startNewSubPath (x, y);
             else trace.lineTo (x, y);
         }
-        neon (g, trace, ink, 1.7f);
+        glow (g, trace, beam, 1.7f);
         g.setColour (white.withAlpha (.65f));
         g.strokePath (trace, PathStrokeType (.65f));
+        g.setColour (Colours::black.withAlpha (.22f));
+        for (int y = bounds.getY(); y < bounds.getBottom(); y += 3)
+            g.drawHorizontalLine (y, screen.getX(), screen.getRight());
+        for (int j = 1; j <= 12; ++j)
+        {
+            g.setColour (Colours::black.withAlpha (.10f));
+            g.drawRoundedRectangle (screen, 15, float (j));
+        }
+        g.setGradientFill (ColourGradient (white.withAlpha (.10f), 0, screen.getY(),
+                                           white.withAlpha (0.f), 0, screen.getCentreY(), false));
+        g.fillEllipse (screen.translated (-25, -66).expanded (32, 0));
     }
 
 private:
@@ -396,7 +456,7 @@ private:
         repaint();
     }
     OwnedArray<Tab> sources;
-    const Colour colours[3] { cyan, pink, amber };
+    const Colour colours[3] { brass, copper, amber };
     Processor::ScopeHistory history {};
     int source = 2;
 };
@@ -423,7 +483,7 @@ public:
     }
     void paint (Graphics& g) override
     {
-        rotor (g, { 60, 48 }, tau * state.turns + indexAngle, index < 4 ? cyan : pink, state.hz(), index);
+        rotor (g, { 60, 48 }, tau * state.turns + indexAngle, index < 4 ? brass : copper, state.hz());
     }
 private:
     int index = 0;
@@ -448,15 +508,19 @@ public:
         addAndMakeVisible (motors);
         addAndMakeVisible (modulation);
         addAndMakeVisible (scope);
-        scope.setBounds (18, 85, 844, 116);
-        for (int i = 0; i < 2; ++i)
+        scope.setBounds (18, 85, 734, 116);
+        const Spec mechanical[] { crosstalkSpec, chassisSpec, widthSpec };
+        const char* names[] { "CROSSTALK", "CHASSIS RES", "STEREO WIDTH" };
+        const char* hints[] { "Adjacent coil bleed up to 25% and magnetic pitch pulling.",
+                              "Body resonance at 85 and 165 Hz during spin-up.",
+                              "Scale the motor image from mono to the full pan or Split positions." };
+        for (int i = 0; i < 3; ++i)
         {
-            const auto& spec = i == 0 ? crosstalkSpec : chassisSpec;
-            auto* knob = new Dial (p, spec.id, spec, i == 0 ? "CROSSTALK" : "CHASSIS RES", amber, false);
+            const auto& spec = mechanical[i];
+            auto* knob = new Dial (p, spec.id, spec, names[i], amber, false);
             controls.add (knob);
-            knob->setTooltip (i == 0 ? "Coil bleed per adjacent motor, up to 8% at maximum."
-                                     : "Level of the 110 Hz chassis resonance on acceleration.");
-            knob->setBounds (877 + i * 110, 107, 110, 88);
+            knob->setTooltip (hints[i]);
+            knob->setBounds (767 + i * 110, 107, 110, 88);
             addAndMakeVisible (knob);
         }
         motors.setBounds (299, 36, 80, 34);
@@ -477,18 +541,35 @@ public:
             rotors[i].bind (i);
             rotors[i].setBounds (37 + 548 * (i / 4) + (i % 4) * 126, 137, 120, 118);
             motorPage.addAndMakeVisible (rotors[i]);
+            auto* pan = new Dial (p, panSpecs[i].id, panSpecs[i], "M" + String (i + 1) + " PAN",
+                                  i < 4 ? brass : copper, false);
+            controls.add (pan);
+            pans[i] = pan;
+            pan->setBounds (rotors[i].getX() + 9, 255, 105, 36);
+            pan->setTooltip ("Motor pan in Stereo mode. Split fixes the two banks left and right.");
+            motorPage.addAndMakeVisible (pan);
         }
 
-        routing = new Menu (p, "routing", pink);
+        routing = new Menu (p, "routing", copper);
         controls.add (routing);
         addAndMakeVisible (routing);
         routing->setBounds (653, 36, 110, 33);
-        routing->onChange = [this] { repaint(); };
+        routing->onChange = [this]
+        {
+            const bool stereo = routing->getSelectedItemIndex() == 0;
+            for (auto* pan : pans)
+            {
+                pan->setEnabled (stereo);
+                pan->setAlpha (stereo ? 1.f : .45f);
+            }
+            repaint();
+        };
+        routing->onChange();
         for (int layer = 0; layer < 3; ++layer)
         {
             const int x = layer == 1 ? 582 : 34;
             auto& page = layer == digital ? digitalPage : motorPage;
-            const auto colour = layer == digital ? amber : layer == 0 ? cyan : pink;
+            const auto colour = layer == digital ? amber : layer == 0 ? brass : copper;
             if (layer != digital)
                 for (auto param : { detune, driftAmount })
                 {
@@ -507,14 +588,14 @@ public:
                 auto* knob = new Dial (p, spec.id, spec, "DISTORTION", colour, false);
                 controls.add (knob);
                 knob->setBounds (x + 4 * filterWidth, 472, 100, 98);
-                knob->setTooltip ("Post-filter saturation with automatic gain compensation.");
+                knob->setTooltip ("Two-stage tube drive with a 220 Hz boost and linked stereo gain compensation.");
                 page.addAndMakeVisible (knob);
             }
             for (auto type : { wave, mode })
             {
                 auto* selector = controls.add (new Choice (p, layer, type, colour));
                 page.addAndMakeVisible (selector);
-                if (type == wave) selector->setBounds (x, 266, 504, 37);
+                if (type == wave) selector->setBounds (x, layer == digital ? 266 : 294, 504, layer == digital ? 37 : 31);
                 else selector->setBounds (x + 132, 431, 372, 34);
             }
             for (int j = 0; j < 4; ++j)
@@ -527,7 +608,7 @@ public:
                     page.addAndMakeVisible (knob);
                 };
                 const int index = layer == digital && j < 2 ? noise + j : accel + j;
-                dial (index, x + 126 * j, 314, 126, 98, specs[index].name);
+                dial (index, x + 126 * j, layer == digital ? 314 : 328, 126, layer == digital ? 98 : 86, specs[index].name);
                 dial (drive + j, x + filterWidth * j, 472, filterWidth, 98, j == 3 ? "Env depth" : specs[drive + j].name);
                 for (int env = 0; env < 2; ++env)
                     dial (filterA + env * 4 + j, x + env * 264 + j * 60, 623, 60, 88,
@@ -552,7 +633,7 @@ public:
         {
             const auto& spec = j == 0 ? crossSpec : masterSpec;
             auto* knob = controls.add (new Dial (p, spec.id, spec, j == 0 ? "CROSS-MOD" : "MASTER",
-                                                j == 0 ? pink : amber, true));
+                                                j == 0 ? copper : amber, true));
             knob->setBounds (785 + j * 171, 9, 160, 72);
             addAndMakeVisible (knob);
         }
@@ -564,20 +645,24 @@ public:
     void paint (juce::Graphics& g) override
     {
         g.fillAll (dark);
-        // Twin-polarity mark and etched rail.
         g.setColour (rim);
         g.drawHorizontalLine (78, 18, 1102);
-        g.setColour (cyan);
-        g.fillRect (18, 77, 106, 2);
-        g.setColour (pink);
-        g.fillRect (126, 77, 57, 2);
-        const Point<float> centre { 44, 45 };
-        for (int j = 0; j < 8; ++j)
-            arc (g, centre, 21, j * tau / 8, (j + .77f) * tau / 8, 7, j < 4 ? pink : cyan);
-        disc (g, centre, 10, white, secondary);
+        const Point<float> centre { 44, 42 };
+        for (int j = 0; j < 14; ++j)
+        {
+            const float a = j * tau / 14;
+            g.setColour (amber);
+            g.drawLine ({ polar (centre, 20, a), polar (centre, 25, a) }, 6);
+        }
+        disc (g, centre, 21, brass, rim);
+        disc (g, centre, 18, dark, surface);
+        disc (g, centre, 16, rim, brass);
+        for (int j = 0; j < 6; ++j)
+            disc (g, polar (centre, 11, j * tau / 6), 3.5f, dark, surface);
+        disc (g, centre, 7, white, secondary);
         disc (g, centre, 4, dark, dark);
         label (g, "MotorSynthClone", { 80, 13, 210, 39 }, 25, white, Justification::centredLeft, true);
-        label (g, "8 MOTORS    /    4 DIGITAL VOICES", { 81, 50, 214, 20 }, 12, secondary,
+        label (g, "8 MOTORS   /   4 DIGITAL VOICES", { 81, 50, 214, 20 }, 12, secondary,
                Justification::centredLeft, true);
         g.setColour (rim);
         g.drawVerticalLine (774, 21, 70);
@@ -585,24 +670,24 @@ public:
         label (g, "ENGINE", { 300, 13, 160, 20 }, 12, secondary, Justification::centredLeft, true);
         label (g, "VOICE MODE", { 494, 13, 140, 20 }, 12, secondary, Justification::centredLeft, true);
         label (g, "MOTOR OUT", { 654, 13, 110, 20 }, 12, secondary, Justification::centredLeft, true);
-        etched (g, { 874, 87, 226, 112 }, amber);
-        label (g, "MECHANICAL", { 874, 89, 226, 18 }, 13, amber, Justification::centred, true);
+        frame (g, { 764, 87, 336, 112 }, amber);
+        label (g, "MASTER   /   MECHANICAL", { 764, 88, 336, 18 }, 13, white, Justification::centred, true);
         g.setOrigin (0, scopeHeight);
         const bool dco = digitalPage.isVisible();
         if (dco) paintLfos (g);
         for (int layer = 0; layer < (dco ? 1 : 2); ++layer)
         {
             const int x = 18 + 548 * layer;
-            const auto colour = dco ? amber : layer == 0 ? cyan : pink;
+            const auto colour = dco ? amber : layer == 0 ? brass : copper;
             const Rectangle<int> bounds { x, 92, 536, 632 };
             if (! g.clipRegionIntersects (bounds)) continue;
-            etched (g, bounds.toFloat(), colour);
+            frame (g, bounds.toFloat(), colour);
             g.setColour (colour);
             g.fillRoundedRectangle (float (x + 18), 109, 5, 16, 1);
             label (g, dco ? "DIGITAL ENGINE" : layer == 0 ? "VOICE 1" : "VOICE 2", { x + 33, 102, 225, 30 },
                    18, colour, Justification::centredLeft, true);
             const bool split = routing->getSelectedItemIndex() == 1;
-            const String output = dco ? "DCO   /   CENTER" : ! split ? "MIXED" : layer == 0 ? "LEFT" : "RIGHT";
+            const String output = dco ? "DCO   /   CENTER" : ! split ? "STEREO" : layer == 0 ? "LEFT" : "RIGHT";
             label (g, output, { x + 338, 104, 178, 24 }, 13, secondary, Justification::centredRight, true);
             if (dco) paintDigital (g);
             g.setColour (rim);
@@ -648,7 +733,7 @@ private:
 
     void paintLfos (Graphics& g)
     {
-        etched (g, { 566, 92, 536, 632 }, amber);
+        frame (g, { 566, 92, 536, 632 }, amber);
         label (g, "MODULATION", { 587, 102, 243, 30 }, 18, amber, Justification::centredLeft, true);
         label (g, "3 ASSIGNABLE LFOs", { 858, 104, 222, 24 }, 13, secondary, Justification::centredRight, true);
         for (int i = 0; i < 3; ++i)
@@ -693,8 +778,9 @@ private:
 
     Processor& processor;
     Component motorPage, digitalPage;
-    Tab motors { "MOTORS", cyan }, modulation { "DCO + LFO", amber };
+    Tab motors { "MOTORS", brass }, modulation { "DCO + LFO", amber };
     Oscilloscope scope;
+    std::array<Dial*, 8> pans {};
     Menu* routing = nullptr;
     OwnedArray<Component> controls;
     TooltipWindow tips { this, 700 };

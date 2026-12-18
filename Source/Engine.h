@@ -53,6 +53,18 @@ inline constexpr Spec distortionSpecs[] {
     { "voice2Distortion", "Voice 2 Distortion", "%", 0, 1, .5f, 0 }
 };
 
+inline constexpr Spec widthSpec { "motorStereoWidth", "Motor Stereo Width", "%", 0, 1, .5f, .75f };
+inline constexpr Spec panSpecs[] {
+    { "motor1Pan", "Motor 1 Pan", "pan", -1, 1, 0, -.8f },
+    { "motor2Pan", "Motor 2 Pan", "pan", -1, 1, 0,  .4f },
+    { "motor3Pan", "Motor 3 Pan", "pan", -1, 1, 0, -.4f },
+    { "motor4Pan", "Motor 4 Pan", "pan", -1, 1, 0,  .8f },
+    { "motor5Pan", "Motor 5 Pan", "pan", -1, 1, 0,  .8f },
+    { "motor6Pan", "Motor 6 Pan", "pan", -1, 1, 0, -.4f },
+    { "motor7Pan", "Motor 7 Pan", "pan", -1, 1, 0,  .4f },
+    { "motor8Pan", "Motor 8 Pan", "pan", -1, 1, 0, -.8f }
+};
+
 constexpr int digital = 2;
 constexpr bool usesParameter (int layer, int index)
 {
@@ -87,7 +99,8 @@ struct Patch
     std::array<Bank, 3> banks {};
     std::array<LfoSettings, 3> lfos {{{ 0, .5f, 0, 0 }, { 1, 2, 0, 0 }, { 0, 5, 0, 0 }}};
     bool unison = false;
-    float split = 1;
+    float split = 0, motorStereoWidth = widthSpec.initial;
+    std::array<float, 8> motorPan {};
     float cross = crossSpec.initial, master = masterSpec.initial;
     float crosstalkAmount = crosstalkSpec.initial, chassisResonance = chassisSpec.initial;
     std::array<float, 2> distortion { distortionSpecs[0].initial, distortionSpecs[1].initial };
@@ -143,12 +156,20 @@ struct Pickup
 using Pickups = std::array<Pickup, 4>;
 float coupledInput (const Pickups&, int slot, float crosstalkAmount);
 
+struct Stereo
+{
+    float left = 0, right = 0;
+    float mono() const { return (left + right) * .5f; }
+};
+
+Stereo panGains (float position, float width);
+
 struct Chassis
 {
-    std::array<Filter::Stage, 2> bands {};
-    float g = 0;
+    std::array<Filter::Stage, 2> low {}, high {};
+    float g85 = 0, g165 = 0;
     void prepare (float rate);
-    float tick (int bank, float excitation);
+    float tick (int channel, float excitation);
     static float limit (float resonance, float amount);
 };
 
@@ -156,11 +177,17 @@ struct AnalogDistortion
 {
     void prepare (float rate);
     void reset();
-    float process (float input, float amount);
+    Stereo process (Stereo input, float amount);
 
 private:
-    float toneCoeff = 0, powerCoeff = 0;
-    float tone = 0, dryPower = 0, wetPower = 0;
+    struct Channel
+    {
+        Filter::Stage emphasis;
+        float previous = 0, tone = 0;
+    };
+    std::array<Channel, 2> channels {};
+    float emphasisG = 0, toneCoeff = 0, powerCoeff = 0;
+    float dryPower = 0, wetPower = 0;
 };
 
 struct Motor : VoicePath
@@ -194,12 +221,6 @@ struct Lfo
     float held = 0, output = 0;
     uint32_t seed = 1;
     float tick (const LfoSettings&, float rate);
-};
-
-struct Stereo
-{
-    float left = 0, right = 0;
-    float mono() const { return (left + right) * .5f; }
 };
 
 class Engine
@@ -252,7 +273,7 @@ private:
     std::array<Lfo, 3> lfos {};
     std::array<float, sizeof (targets) / sizeof (Target)> offsets {};
     Stereo dc;
-    Chassis chassis;
+    std::array<Chassis, 2> chassis;
     std::array<AnalogDistortion, 2> saturation;
     std::array<float, 2> motorMix {};
     float rate = 48000, smoothing = 0, modSmoothing = 0, dcRate = 0;
