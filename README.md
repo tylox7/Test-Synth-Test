@@ -1,6 +1,6 @@
 # MotorSynthClone
 
-Version 1.2 adds round-robin Poly mode, eight-motor Unison and live rotor displays to the four-note VST3 instrument. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
+Version 1.3 gives each of the eight motors a permanent calibration, disc wobble and speed-dependent flutter. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
 
 ## Build on 64-bit Windows
 
@@ -22,7 +22,7 @@ The finished bundle is at `build\MotorSynthClone_artefacts\Release\VST3\MotorSyn
 3. Route MIDI to the track. Play a four-note chord. Motors 01–04 show Voice 1 and motors 05–08 show Voice 2. Each pair follows the same note.
 4. Drag knobs vertically or horizontally. Double-click a knob to restore its default. Select a waveform or filter by clicking its button. Drag the bottom-right corner to resize.
 
-The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 74 parameters. The 69 existing parameter IDs and their order are preserved. Older sessions start in Poly with the original drift amount. Loading a version 1.0 patch selects Mixed, mutes the DCO and clears all LFO assignments.
+The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 74 parameters. Version 1.3 preserves all 74 parameter IDs and their order. The new motor calibrations apply to recalled patches, so the sound may change slightly. Sessions from before 1.2 start in Poly with Drift at 100%. Loading a version 1.0 patch selects Mixed, mutes the DCO and clears all LFO assignments.
 
 ## Voice mode
 
@@ -30,9 +30,27 @@ The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones
 
 **UNISON** assigns all eight motors and all four digital slots to one note, with reduced gain per slot. The last key takes priority. Releasing it returns to the previous held key, respecting the sustain pedal. Switching modes while holding notes redistributes them without resetting the motors.
 
-Each motor bank has two sliders above its rotors. **Detune** sets the outer Unison offsets in cents. At the default 12 cents, the four offsets are −12, −4, +4 and +12 cents. **Drift** controls independent random speed fluctuations in both modes. Set Drift to 0% to isolate the tuning spread or 100% for the original instability. Digital oscillators retain their own tuning.
+Each motor bank has two sliders above its rotors. **Detune** sets the outer Unison offsets in cents. At the default 12 cents, the four offsets are −12, −4, +4 and +12 cents before individual calibration. **Drift** controls slow speed wander, disc wobble and bearing flutter for that bank in both modes. The digital oscillators keep their own tuning.
 
 To audition silent rotation, set both motor Brake controls to 2 seconds and all three amp releases to 10 ms. Play one note in Unison, then release it. The sound fades quickly while the eight wheels keep slowing. MIDI All Sound Off and processor reset stop rotation immediately.
+
+## Individual motors
+
+Hover over any rotor to see its acceleration and brake rates, pitch trim and gain trim. Each profile comes from the motor index (0–7 in code, 01–08 on the panel). Repeated notes, voice stealing, mode changes, panic, sample-rate changes and session reloads preserve the same calibration.
+
+| Fixed property | Range | Effect |
+| --- | --- | --- |
+| Acceleration rate | 90–112% | Higher values reach the target sooner |
+| Brake rate | 88–114% | Higher values slow down sooner |
+| Pitch trim | ±4.5 cents | Adds to Tune and the Unison spread |
+| Disc phase and eccentricity | 0–2π and 0.08–0.22% | Modulates pitch and amplitude once per revolution at 100% Drift |
+| Coil skew | ±0.08 | Adds a small asymmetric component to the M pickup |
+| Optical duty cycle | 48.5–51.5% | Shifts the falling edge of the square wave |
+| Gain trim | ±0.6 dB | Adjusts each motor after its filter |
+
+At 0% Drift, the time-varying wobble, flutter and wander disappear. Static calibration, timing and pickup differences remain. At 100%, a band of noise around 12–95 Hz adds subtle flutter that increases with RPM. At 200%, all three fluctuations double. The audio engine drives the visible rotation from each motor's instantaneous RPM.
+
+To compare timing, select **UNISON**, match both banks' Tune settings, set Detune and Drift to zero and use a 500 ms Acceleration and 2 s Brake on both banks. Hold A4, then release it. Compare the frequency readouts as the motors approach their individual targets and coast down. Switch to **POLY** and repeat A4 to hear each pair in sequence.
 
 ## Stereo output
 
@@ -52,7 +70,7 @@ For a moving pad, start with the DCO triangle, Noise at 8%, Fold at 35% and Cuto
 
 ## Sound design
 
-- **Motor motion.** Acceleration and Brake set the time to cover 99% of a rising or falling speed change. On release, the motor brakes toward rest independently of the amp envelope. Longer Brake settings keep the pitch steadier during the audible tail.
+- **Motor motion.** Acceleration and Brake set the nominal time to cover 99% of a rising or falling speed change. Each motor divides that time by its corresponding rate multiplier. On release, the motor brakes toward rest independently of the amp envelope. Longer Brake settings keep the pitch steadier during the audible tail.
 - **Rotors.** The readings show oscillator frequency in hertz. Each simulated motor advances a separate, speed-compressed display phase on the audio thread. The editor requests updates at 60 Hz and reads a consistent speed and phase pair for each wheel, even when the amp is silent. Actual frame delivery depends on host scheduling. If the host suspends audio processing, the rotor simulation pauses with it.
 - **Waveforms.** Sine, saw and square model the optical discs. Saw and square use polyBLEP edge correction. M combines the fundamental with even and odd harmonics and a commutator component around the twelfth harmonic. Higher partials fade out near Nyquist.
 - **Tune and level.** Each bank spans ±24 semitones. The initial sound layers M with a saw one octave lower and a centered digital sine. Try tuning the saw to +0.07 semitones for a slow beating unison.
@@ -70,7 +88,7 @@ cmake --build build --config Release --target MotorTests --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The tests check motor timing at 44.1, 48 and 96 kHz, voice stealing, sustain, filter responses, all 16 oscillator/filter combinations, cross-modulation, sample-accurate MIDI, parameter recall, output channels, and rotor data. The suite also checks per-channel isolation, mono fold-down, DCO polyphony and filtering, noise and folding, LFO shapes and assignments, and migration of version 1.0 sessions. The rotor tests check repeated strikes, slot stealing, pedal and mode changes, detune spread, silent braking and the painted motion of all eight wheels. Pass two PNG paths to MotorTests to capture both editor pages with a test chord.
+The tests check motor timing at 44.1, 48 and 96 kHz, voice stealing, sustain, filter responses, all 16 oscillator/filter combinations, cross-modulation, sample-accurate MIDI, parameter recall, output channels, and rotor data. The suite also checks per-channel isolation, mono fold-down, DCO polyphony and filtering, noise and folding, LFO shapes and assignments, and migration of version 1.0 sessions. The motor tests verify profile bounds and uniqueness, deterministic motion, calibration after panic, RPM-dependent flutter, phase-locked wobble, pickup bias, duty cycle, gain trims, repeated strikes, slot stealing, pedal and mode changes, detune spread, silent braking and the painted motion of all eight wheels. Pass two PNG paths to MotorTests to capture both editor pages with a test chord.
 
 The GitHub Actions workflow builds a native x64 VST3 with Visual Studio 2022. The optional LLVM-MinGW compatibility code is excluded on MSVC. JUCE 8.0.4 does not officially support MinGW. Test in your target DAW before relying on the plug-in in a session.
 

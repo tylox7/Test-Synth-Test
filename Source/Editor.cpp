@@ -236,7 +236,7 @@ void rotor (Graphics& g, Point<float> c, float angle, Colour colour, float hz, i
            { int (c.x) - 60, int (c.y) + 49, 120, 19 }, 14, running ? colour : secondary);
 }
 
-class RotorDisplay final : public Component
+class RotorDisplay final : public Component, public SettableTooltipClient
 {
 public:
     void bind (int motor)
@@ -244,6 +244,11 @@ public:
         index = motor;
         setComponentID ("rotor" + String (motor + 1));
         setName ("Motor " + String (motor + 1));
+        const auto t = MotorTolerances::forIndex (motor);
+        setTooltip (getName() + "   /   Accel " + String (100 * t.accelMultiplier, 1)
+                    + "%   Brake " + String (100 * t.brakeMultiplier, 1)
+                    + "%\nPitch " + String (t.staticPitchOffsetCents, 2)
+                    + " ct   Gain " + String (t.gainTrimDb, 2) + " dB");
     }
     void update (RotorState snapshot)
     {
@@ -319,7 +324,7 @@ public:
                     controls.add (bar);
                     bar->setSliderStyle (Slider::LinearHorizontal);
                     bar->setTooltip (param == detune ? "Unison spread in cents above and below pitch"
-                                                     : "Motor drift in both modes. 100% is the original drift.");
+                                                     : "Scales drift, disc wobble and bearing flutter. Fixed trims remain at 0%.");
                     bar->setBounds (x + (param == detune ? 137 : 290), 100, 128, 33);
                     page.addAndMakeVisible (bar);
                 }

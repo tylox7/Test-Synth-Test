@@ -28,14 +28,16 @@ float blep (float p, float dt)
     return 0;
 }
 
-float oscillator (int shape, float phase, float dt)
+float oscillator (int shape, float phase, float dt, float duty = .5f, float skew = 0)
 {
     if (shape == 1)
         return 2 * phase - 1 - blep (phase, dt);
     if (shape == 2)
     {
-        const float other = phase < 0.5f ? phase + 0.5f : phase - 0.5f;
-        return 0.78f * ((phase < 0.5f ? 1.f : -1.f) + blep (phase, dt) - blep (other, dt));
+        // Centre the asymmetric pulse and move its falling BLEP with the disc edge.
+        const float other = phase - duty + (phase < duty ? 1.f : 0.f);
+        const float pulse = (phase < duty ? 2.f : 0.f) - 2 * duty;
+        return .78f * (pulse + blep (phase, dt) - blep (other, dt));
     }
 
     const float angle = 2 * pi * phase;
@@ -55,6 +57,8 @@ float oscillator (int shape, float phase, float dt)
         prev = now;
         now = next;
     }
+    // A weak quadratic pickup bias. Remove its DC and fade the second harmonic.
+    sum += skew * (fundamental * fundamental - .5f) * std::clamp ((.49f - 2 * dt) * 12.5f, 0.f, 1.f);
     return .68f * sum;
 }
 }
@@ -136,22 +140,71 @@ float Filter::process (float x, float fc, float res, int type)
     return type == 0 ? lp4 : y;
 }
 
-void Motor::advanceRotation (float targetHz, float up, float down, float driftScale, float rate)
+MotorTolerances MotorTolerances::forIndex (int motorIndex)
 {
-    // One simulated revolution per oscillator period. Brake independently of the VCA.
-    const float target = targetHz * 60;
-    currentRPM += (target - currentRPM) * (target > currentRPM ? up : down);
-    if (target == 0 && currentRPM < .6f) currentRPM = 0;
+    // A separate, reproducible calibration stream in panel order, independent
+    // of all evolving noise state. Keep the seed and field order stable.
+    uint32_t state = 0x31a05debu + 0x9e3779b9u * (uint32_t (motorIndex) + 1u);
+    auto draw = [&] (float lo, float hi)
+    {
+        return lo + (hi - lo) * (.5f + .5f * randomBipolar (state));
+    };
+    return { draw (.90f, 1.12f), draw (.88f, 1.14f), draw (-4.5f, 4.5f),
+             draw (0, 2 * pi), draw (.0008f, .0022f),
+             draw (-.08f, .08f), draw (.485f, .515f), draw (-.6f, .6f) };
+}
+
+void Motor::prepare (int motorIndex, float rate)
+{
+    *this = {};
+    tolerances = MotorTolerances::forIndex (motorIndex);
+    pitchRatio = std::exp2 (tolerances.staticPitchOffsetCents / 1200);
+    gainTrim = std::exp2 (tolerances.gainTrimDb / 6.0206f);
+    seed = 0x6458a9c3u + 0x9e3779b9u * (uint32_t (motorIndex) + 1u);
+    flutterSeed = seed ^ 0xb537e421u;
+    fastCoeff = -std::expm1 (-2 * pi * 95 / rate);
+    slowCoeff = -std::expm1 (-2 * pi * 12 / rate);
+    // Filtered white noise power falls as the sample rate rises.
+    flutterScale = .005f * std::sqrt (rate / 48000);
+}
+
+void Motor::advanceRotation (float targetHz, const Bank& p, float rate)
+{
+    const double target = targetHz * pitchRatio * 60;
+    const bool rising = target > currentRPM;
+    const float speed = rising ? tolerances.accelMultiplier : tolerances.brakeMultiplier;
+    const float timeMs = (rising ? p[accel] : p[brake]) / speed;
+    if (lastTimeMs != timeMs)
+    {
+        lastTimeMs = timeMs;
+        slew = coefficient (timeMs, rate);
+    }
+    currentRPM += (target - currentRPM) * slew;
+    if (target == 0 && currentRPM < .6) currentRPM = 0;
+
     if (--countdown <= 0)
     {
         driftGoal = randomBipolar (seed) * .0014f;
         countdown = int (rate * (.04f + float (seed >> 16) * .000001f));
     }
     drift += (driftGoal - drift) * (45.f / rate);
-    rotor.rpm = currentRPM * (1 + drift * driftScale);
+
+    // Difference of two one-poles emphasises bearing noise around 12–95 Hz.
+    const float white = randomBipolar (flutterSeed);
+    fast += fastCoeff * (white - fast);
+    slow += slowCoeff * (white - slow);
+    const float rpm = float (currentRPM);
+    flutter = (fast - slow) * flutterScale * (1 + .5f * rpm / (rpm + 26400));
+
+    // One eccentricity cycle per revolution, including during silent braking.
+    // Keep these perturbations out of the inertia integrator to avoid a random walk.
+    const float scale = p[driftAmount] * .01f;
+    wobble = scale * tolerances.eccentricityAmount
+             * std::sin (2 * pi * float (rotorPhase) + tolerances.discEccentricityPhase);
+    rotor.rpm = rpm * (1 + wobble + scale * (drift + flutter));
     const float hz = rotor.hz();
-    phase += hz / rate;
-    if (phase >= 1) phase -= 1;
+    rotorPhase += hz / rate;
+    if (rotorPhase >= 1) rotorPhase -= 1;
 
     // A bounded visual speed avoids aliasing fast audio cycles at display rates.
     // Integrating here keeps motion independent of UI stalls and editor lifetime.
@@ -160,13 +213,15 @@ void Motor::advanceRotation (float targetHz, float up, float down, float driftSc
     rotor.turns = float (displayTurns);
 }
 
-float Motor::tick (float target, const Bank& p, float up, float down, float gain, float rate)
+float Motor::tick (float target, const Bank& p, float gain, float rate)
 {
-    advanceRotation (target, up, down, p[driftAmount] * .01f, rate);
+    advanceRotation (target, p, rate);
     if (ampEnv.stage == Envelope::idle) return 0;
     const float hz = rotor.hz();
-    const float raw = oscillator (int (p[wave]), float (phase), hz / rate) * std::min (1.f, hz / 12);
-    return process (raw, p, gain, rate);
+    const float tone = oscillator (int (p[wave]), float (rotorPhase), hz / rate,
+                                   tolerances.squareDuty, tolerances.coilHarmonicSkew);
+    const float raw = tone * (1 + wobble) * std::min (1.f, hz / 12);
+    return gainTrim * process (raw, p, gain, rate);
 }
 
 void VoicePath::start()
@@ -248,10 +303,9 @@ void Engine::prepare (float sampleRate, const Patch& p)
     bends.fill (1);
     pedals.fill (false);
     serial = 0;
-    uint32_t seed = 0x6458a9c3u;
-    for (auto& slot : slots)
-        for (auto& m : slot.motors)
-            m.seed = (seed += 0x9e3779b9u);
+    for (int i = 0; i < 8; ++i) slots[i % 4].motors[i / 4].prepare (i, rate);
+    // Preserve the original digital noise and LFO sequences.
+    uint32_t seed = 0x5614778bu;
     for (auto& slot : slots) slot.dco.seed = (seed += 0x9e3779b9u);
     for (auto& lfo : lfos)
     {
@@ -414,9 +468,9 @@ void Engine::allOff (int channel, bool immediate)
             if (! immediate) { release (s); continue; }
             for (auto& m : s.motors)
             {
-                const auto seed = m.seed;
-                m = {};
-                m.seed = seed;
+                static_cast<VoicePath&> (m) = {};
+                m.currentRPM = m.rotorPhase = m.displayTurns = 0;
+                m.rotor = {};
             }
             const auto noiseSeed = s.dco.seed;
             s.dco = {};
@@ -475,8 +529,6 @@ Stereo Engine::next()
     for (int i = 0; i < 3; ++i)
     {
         const auto& p = banks[i];
-        const float up = i == digital ? 0 : coefficient (p[accel], rate);
-        const float down = i == digital ? 0 : coefficient (p[brake], rate);
         const float ratio = std::exp2 (p[tune] / 12);
         // Symmetric cents about the bank tuning, with independent motor drift.
         const float inner = current.unison && i != digital ? std::exp2 (p[detune] / 3600.f) : 1.f;
@@ -498,7 +550,7 @@ Stereo Engine::next()
             {
                 auto& m = s.motors[i];
                 if (! s.gated && m.currentRPM == 0 && m.ampEnv.stage == Envelope::idle) continue;
-                value = m.tick (s.gated ? pitch : 0, p, up, down, push, rate);
+                value = m.tick (s.gated ? pitch : 0, p, push, rate);
                 if (i == 0) modulator[n] = std::tanh (value);
                 else value *= 1 + cross * .01f * modulator[n];
             }

@@ -26,27 +26,41 @@ double advance (Engine& e, int samples)
     return energy;
 }
 
+float calibrated (int i, float hz)
+{
+    return hz * std::exp2 (MotorTolerances::forIndex (i).staticPitchOffsetCents / 1200);
+}
+
+// The bank time is the nominal time to close 99% of a step.
+float remaining (float fraction, float multiplier)
+{
+    return std::pow (.01f, fraction * multiplier);
+}
+
 void mechanics()
 {
     for (int rate : { 44100, 48000, 96000 })
     {
         Patch p;
+        p.banks[0][driftAmount] = p.banks[1][driftAmount] = 0;
+        const auto t = MotorTolerances::forIndex (0);
+        const float a = calibrated (0, 440);
         p.banks[0][accel] = 100;
         p.banks[0][brake] = 400;
         Engine e;
         e.prepare (float (rate), p);
         e.noteOn (1, 69, 1);
         advance (e, rate / 20);
-        check (std::abs (e.frequency (0, 0) - 396) < 1, "Spin-up rate");
+        check (std::abs (e.frequency (0, 0) - a * (1 - remaining (.5f, t.accelMultiplier))) < .01f, "Spin-up rate");
         advance (e, rate);
-        check (std::abs (e.frequency (1, 0) - 220) < 1, "Independent tuning");
+        check (std::abs (e.frequency (1, 0) - calibrated (4, 220)) < .01f, "Independent tuning");
         e.pedal (1, true);
         e.noteOff (1, 69);
         advance (e, rate / 10);
-        check (std::abs (e.frequency (0, 0) - 440) < 1, "Sustain pedal");
+        check (std::abs (e.frequency (0, 0) - a) < .01f, "Sustain pedal");
         e.pedal (1, false);
         advance (e, rate / 5);
-        check (std::abs (e.frequency (0, 0) - 44) < 1, "Brake rate");
+        check (std::abs (e.frequency (0, 0) - a * remaining (.5f, t.brakeMultiplier)) < .01f, "Brake rate");
         advance (e, rate);
         check (advance (e, 500) < 1e-10, "Release tail");
         for (int j = 0; j < 4; ++j) e.noteOn (1, 69 + j, 1);
@@ -56,9 +70,108 @@ void mechanics()
                 check (e.frequency (i, j) > 210, "Inactive motor in chord");
         e.noteOn (1, 57, 1);
         advance (e, rate / 5);
-        check (std::abs (e.frequency (0, 1) - 242) < 1, "Steal preserves downward inertia");
+        const auto b = remaining (.5f, MotorTolerances::forIndex (1).brakeMultiplier);
+        check (std::abs (e.frequency (0, 1) - calibrated (1, 220 * (1 + b))) < .01f, "Steal preserves downward inertia");
         e.allOff (1, true);
         check (advance (e, 100) == 0, "All sound off");
+    }
+}
+
+void profiles()
+{
+    using T = MotorTolerances;
+    auto verify = [] (float T::*field, float lo, float hi)
+    {
+        for (int i = 0; i < 8; ++i)
+        {
+            const float value = T::forIndex (i).*field;
+            check (value >= lo && value <= hi, "Tolerance out of bounds");
+            Motor m;
+            m.prepare (i, 96000);
+            check (m.tolerances.*field == value, "Sample rate changed calibration");
+            for (int j = 0; j < i; ++j)
+                check (value != T::forIndex (j).*field, "Duplicate motor calibration");
+        }
+    };
+    verify (&T::accelMultiplier, .90f, 1.12f);
+    verify (&T::brakeMultiplier, .88f, 1.14f);
+    verify (&T::staticPitchOffsetCents, -4.5f, 4.5f);
+    verify (&T::discEccentricityPhase, 0, 6.283186f);
+    verify (&T::eccentricityAmount, .0008f, .0022f);
+    verify (&T::coilHarmonicSkew, -.08f, .08f);
+    verify (&T::squareDuty, .485f, .515f);
+    verify (&T::gainTrimDb, -.6f, .6f);
+
+    Patch p;
+    p.unison = true;
+    for (auto& bank : p.banks)
+    {
+        bank[tune] = bank[detune] = bank[driftAmount] = 0;
+        bank[accel] = bank[brake] = 500;
+    }
+    Engine e;
+    e.prepare (48000, p);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        e.noteOn (1, 69, 1);
+        advance (e, 4800);
+        std::array<float, 8> turns {};
+        for (int i = 0; i < 8; ++i)
+        {
+            const float rise = 1 - remaining (.2f, T::forIndex (i).accelMultiplier);
+            check (std::abs (e.rotor (i).hz() - calibrated (i, 440) * rise) < .01f, "Unison spin-up");
+            turns[i] = e.rotor (i).turns;
+        }
+        const auto range = std::minmax_element (turns.begin(), turns.end());
+        check (*range.second - *range.first > .01f, "Rotor indicators lack timing spread");
+        e.noteOff (1, 69);
+        advance (e, 4800);
+        for (int i = 0; i < 8; ++i)
+        {
+            const auto t = T::forIndex (i);
+            const float hz = calibrated (i, 440) * (1 - remaining (.2f, t.accelMultiplier));
+            check (std::abs (e.rotor (i).hz() - hz * remaining (.2f, t.brakeMultiplier)) < .01f,
+                   "Unison coast-down");
+        }
+        e.allOff (1, true);
+    }
+}
+
+void modulation()
+{
+    Patch p;
+    auto& bank = p.banks[0];
+    bank[accel] = bank[brake] = 1;
+    Motor low, high, copy;
+    low.prepare (5, 48000);
+    high.prepare (5, 48000);
+    copy.prepare (5, 48000);
+    double lowPower = 0, highPower = 0, change = 0;
+    for (int n = 0; n < 48000; ++n)
+    {
+        const float prev = low.flutter;
+        const auto& t = low.tolerances;
+        const double angle = 6.283185307179586 * low.rotorPhase + t.discEccentricityPhase;
+        const float pitch = n < 24000 ? 55.f : 110.f;
+        low.advanceRotation (pitch, bank, 48000);
+        copy.advanceRotation (pitch, bank, 48000);
+        high.advanceRotation (1760, bank, 48000);
+        check (std::abs (low.wobble - t.eccentricityAmount * std::sin (angle)) < 1.e-8,
+               "Disc wobble failed to follow the shaft");
+        check (low.rotor.rpm == copy.rotor.rpm && low.rotor.turns == copy.rotor.turns,
+               "Non-reproducible motor sequence");
+        lowPower += low.flutter * low.flutter;
+        highPower += high.flutter * high.flutter;
+        change += (low.flutter - prev) * (low.flutter - prev);
+    }
+    check (lowPower > 1.e-5 && change < .1 * lowPower && highPower > 1.4 * lowPower,
+           "Flutter smoothing or RPM scaling");
+    bank[driftAmount] = 0;
+    for (int n = 0; n < 1000; ++n)
+    {
+        low.advanceRotation (110, bank, 48000);
+        check (low.wobble == 0 && std::abs (low.rotor.hz() - calibrated (5, 110)) < .001f,
+               "Zero Drift must leave just the static calibration");
     }
 }
 
@@ -73,6 +186,34 @@ double response (int type, float testHz)
         if (n >= 24000) energy += sample * sample;
     }
     return std::sqrt (energy / 12000);
+}
+
+void pickup()
+{
+    Patch p;
+    auto& bank = p.banks[0];
+    bank[driftAmount] = 0;
+    for (int shape = 0; shape < 4; ++shape)
+    {
+        bank[wave] = float (shape);
+        Motor motor;
+        motor.prepare (3, 48000);
+        motor.start();
+        auto neutral = motor;
+        neutral.tolerances.squareDuty = .5f;
+        neutral.tolerances.coilHarmonicSkew = 0;
+        auto unity = motor;
+        unity.gainTrim = 1;
+        double diff = 0;
+        for (int n = 0; n < 4800; ++n)
+        {
+            const float x = motor.tick (220, bank, 1, 48000);
+            diff += std::abs (x - neutral.tick (220, bank, 1, 48000));
+            check (std::abs (x - unity.tick (220, bank, 1, 48000) *
+                   std::pow (10.f, motor.tolerances.gainTrimDb / 20)) < 1.e-6f, "Motor gain trim");
+        }
+        check (shape < 2 ? diff == 0 : diff > 1, "Pickup bias and optical duty cycle");
+    }
 }
 
 void sound()
@@ -240,7 +381,7 @@ void allocation()
         for (int i = 0; i < 8; ++i)
         {
             const float expected = i % 4 == n % 4 ? (i < 4 ? 440.f : 220.f) : 0.f;
-            check (std::abs (expected - e.rotor (i).hz()) < .1f, "Repeated key did not rotate through pairs");
+            check (std::abs (calibrated (i, expected) - e.rotor (i).hz()) < .1f, "Repeated key did not rotate through pairs");
         }
         e.noteOff (1, 69);
         advance (e, 3200);
@@ -265,7 +406,7 @@ void allocation()
     e.noteOn (1, 69, 1);
     e.noteOff (1, 69);
     advance (e, 3200);
-    check (e.frequency (0, 0) == 0 && e.frequency (0, 1) > 439, "Overlapping repeated key release");
+    check (e.frequency (0, 0) == 0 && std::abs (e.frequency (0, 1) - calibrated (1, 440)) < .01f, "Overlapping repeated key release");
 
     p.unison = true;
     p.banks[0][detune] = 12;
@@ -278,7 +419,7 @@ void allocation()
     for (int i = 0; i < 8; ++i)
     {
         const float base = i < 4 ? 440.f : 220.f;
-        const float cents = 1200 * std::log2 (e.rotor (i).hz() / base);
+        const float cents = 1200 * std::log2 (e.rotor (i).hz() / calibrated (i, base));
         check (std::abs (cents - (2 * (i % 4) - 3) * (i < 4 ? 4 : 8)) < .1f, "Bank detune spread");
     }
     e.noteOff (1, 69);
@@ -289,7 +430,8 @@ void allocation()
     for (int i = 0; i < 8; ++i)
     {
         const auto now = e.rotor (i);
-        const float expectedRatio = i < 4 ? .316228f : .562341f;
+        const float expectedRatio = remaining (i < 4 ? .25f : .125f,
+                                               MotorTolerances::forIndex (i).brakeMultiplier);
         check (std::abs (now.rpm / before[i].rpm - expectedRatio) < .001f, "Brake independent of gate");
         check (now.turns != before[i].turns && now.turns >= 0 && now.turns < 1, "Coasting display phase");
     }
@@ -322,7 +464,9 @@ void allocation()
     e.prepare (48000, p);
     e.noteOn (1, 69, 1);
     advance (e, 24000);
-    check (e.frequency (0, 0) != e.frequency (0, 1), "Independent motor drift");
+    const float first = e.frequency (0, 0);
+    advance (e, 1200);
+    check (std::abs (e.frequency (0, 0) - first) > .001f, "Dynamic motor drift");
 }
 
 // Exercise the JUCE timer's actual callback and compare the painted rotor
@@ -502,7 +646,10 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI gui;
     try
     {
+        profiles();
+        modulation();
         mechanics();
+        pickup();
         sound();
         routingAndDigital();
         allocation();

@@ -119,15 +119,28 @@ struct RotorState
     float hz() const { return rpm / 60; }
 };
 
+struct MotorTolerances
+{
+    float accelMultiplier, brakeMultiplier, staticPitchOffsetCents;
+    float discEccentricityPhase, eccentricityAmount;
+    float coilHarmonicSkew, squareDuty, gainTrimDb;
+    static MotorTolerances forIndex (int motorIndex);
+};
+
 struct Motor : VoicePath
 {
-    double phase = 0, displayTurns = 0;
-    float currentRPM = 0, drift = 0, driftGoal = 0;
+    MotorTolerances tolerances {};
+    double rotorPhase = 0, displayTurns = 0, currentRPM = 0;
+    float pitchRatio = 1, gainTrim = 1;
+    float lastTimeMs = 0, slew = 0;
+    float drift = 0, driftGoal = 0, wobble = 0, flutter = 0;
+    float fast = 0, slow = 0, fastCoeff = 0, slowCoeff = 0, flutterScale = 0;
     RotorState rotor;
-    uint32_t seed = 1;
+    uint32_t seed = 1, flutterSeed = 1;
     int countdown = 0;
-    void advanceRotation (float targetHz, float up, float down, float driftScale, float rate);
-    float tick (float target, const Bank&, float up, float down, float gain, float sampleRate);
+    void prepare (int motorIndex, float rate);
+    void advanceRotation (float targetHz, const Bank&, float rate);
+    float tick (float target, const Bank&, float gain, float sampleRate);
 };
 
 struct Dco : VoicePath
