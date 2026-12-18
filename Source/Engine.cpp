@@ -206,22 +206,54 @@ void Motor::advanceRotation (float targetHz, const Bank& p, float rate)
     rotorPhase += hz / rate;
     if (rotorPhase >= 1) rotorPhase -= 1;
 
-    // A bounded visual speed avoids aliasing fast audio cycles at display rates.
-    // Integrating here keeps motion independent of UI stalls and editor lifetime.
-    displayTurns += (4.0 * hz / (400.0 + hz)) / rate;
-    if (displayTurns >= 1) displayTurns -= 1;
+    // Sweep against the calibrated note (including bend and detune). Use
+    // the shaft speed, excluding pickup flutter. Coast against rest on release.
+    const double error = target > 0 ? (currentRPM - target) / target : currentRPM / 24000;
+    const double delta = std::abs (error) - (target > 0 ? .001 : 0);
+    if (delta > 0)
+    {
+        // At most 1.4 turns/s: even the fastest ring stays legible at 60 Hz.
+        displayTurns += std::copysign (1.4 * delta / (.2 + delta), error) / rate;
+        displayTurns -= std::floor (displayTurns);
+    }
     rotor.turns = float (displayTurns);
 }
 
-float Motor::tick (float target, const Bank& p, float gain, float rate)
+Pickup Motor::generate (float target, const Bank& p, float rate)
 {
     advanceRotation (target, p, rate);
-    if (ampEnv.stage == Envelope::idle) return 0;
     const float hz = rotor.hz();
-    const float tone = oscillator (int (p[wave]), float (rotorPhase), hz / rate,
-                                   tolerances.squareDuty, tolerances.coilHarmonicSkew);
-    const float raw = tone * (1 + wobble) * std::min (1.f, hz / 12);
+    const float phase = float (rotorPhase), dt = hz / rate;
+    const float scale = (1 + wobble) * std::min (1.f, hz / 12);
+    // The coil remains live behind an optical disc, even while coasting.
+    const float coil = scale * oscillator (3, phase, dt, .5f, tolerances.coilHarmonicSkew);
+    const int shape = int (p[wave]);
+    const float raw = shape == 3 ? coil : scale * oscillator (shape, phase, dt, tolerances.squareDuty);
+    return { raw, coil };
+}
+
+float coupledInput (const Pickups& bank, int slot, float driftPercent)
+{
+    const float left = slot > 0 ? bank[slot - 1].coil : 0;
+    const float right = slot < 3 ? bank[slot + 1].coil : 0;
+    return bank[slot].selected + .0002f * driftPercent * (left + right);
+}
+
+float Motor::filterPickup (float raw, const Bank& p, float gain, float rate)
+{
+    if (ampEnv.stage == Envelope::idle) return 0;
     return gainTrim * process (raw, p, gain, rate);
+}
+
+void Chassis::prepare (float rate)
+{
+    bands = {};
+    g = std::tan (pi * 110 / rate);
+}
+
+float Chassis::tick (int bank, float excitation)
+{
+    return bands[bank].process (excitation, g, 1.f / 3.5f, 1);
 }
 
 void VoicePath::start()
@@ -292,6 +324,8 @@ void Engine::prepare (float sampleRate, const Patch& p)
     rate = sampleRate;
     current = goal = p;
     smoothing = coefficient (15, rate);
+    chassis.prepare (rate);
+    motorMix = {};
     dcRate = -std::expm1 (-2 * pi * 6 / rate);
     dc = {};
     modSmoothing = coefficient (2, rate);
@@ -477,7 +511,7 @@ void Engine::allOff (int channel, bool immediate)
             s.dco.seed = noiseSeed;
             s.gated = s.held = false;
         }
-    if (immediate) dc = {};
+    if (immediate) { dc = {}; chassis.bands = {}; }
     if (current.unison && ! slots[0].gated) restoreKeys();
 }
 
@@ -535,27 +569,42 @@ Stereo Engine::next()
         const float outer = inner * inner * inner;
         const float spread[] { 1 / outer, 1 / inner, inner, outer };
         const float push = std::exp2 (p[drive] / 6.0206f);
+        Pickups pickups {};
+        float torque = 0;
         for (int n = 0; n < 4; ++n)
         {
             auto& s = slots[n];
             if (i == 0) smooth (s.gain, s.velocity);
             const float pitch = std::min (.44f * rate, s.pitch * ratio * spread[n] * bends[s.channel]);
-            float value = 0;
             if (i == digital)
             {
-                if (s.dco.ampEnv.stage == Envelope::idle) continue;
-                value = s.dco.tick (pitch, p, push, rate);
+                if (s.dco.ampEnv.stage != Envelope::idle)
+                    sum[i] += s.dco.tick (pitch, p, push, rate) * s.gain * p[level] * .01f;
+                continue;
             }
-            else
-            {
-                auto& m = s.motors[i];
-                if (! s.gated && m.currentRPM == 0 && m.ampEnv.stage == Envelope::idle) continue;
-                value = m.tick (s.gated ? pitch : 0, p, push, rate);
-                if (i == 0) modulator[n] = std::tanh (value);
-                else value *= 1 + cross * .01f * modulator[n];
-            }
-            sum[i] += value * s.gain * p[level] * .01f;
+            auto& m = s.motors[i];
+            if (! s.gated && m.currentRPM == 0 && m.ampEnv.stage == Envelope::idle) continue;
+            const double previousRPM = m.currentRPM;
+            pickups[n] = m.generate (s.gated ? pitch : 0, p, rate);
+            const float accelerationSpike = std::max (0.f, float (m.currentRPM - previousRPM));
+            torque += accelerationSpike * s.gain;
         }
+        if (i == digital) continue;
+
+        // Read only this frame's raw pickups. No feedback, wrap or cross-bank leakage.
+        for (int n = 0; n < 4; ++n)
+        {
+            auto& s = slots[n];
+            const float input = coupledInput (pickups, n, p[driftAmount]);
+            float value = s.motors[i].filterPickup (input, p, push, rate);
+            if (i == 0) modulator[n] = std::tanh (value);
+            else value *= 1 + cross * .01f * modulator[n];
+            sum[i] += value * s.gain;
+        }
+        // Normalise the per-sample RPM delta to real time and limit stacked attacks.
+        const float body = chassis.tick (i, std::tanh (torque * rate / 4000000.f));
+        motorMix[i] = sum[i] * p[level] * .01f;
+        sum[i] = motorMix[i] + .18f * body * p[level] * .01f;
     }
 
     const float gain = .28f * std::exp2 (current.master / 6.0206f);

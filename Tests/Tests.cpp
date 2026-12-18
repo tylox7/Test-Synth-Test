@@ -123,7 +123,8 @@ void profiles()
             turns[i] = e.rotor (i).turns;
         }
         const auto range = std::minmax_element (turns.begin(), turns.end());
-        check (*range.second - *range.first > .01f, "Rotor indicators lack timing spread");
+        // The new strobe integrates bounded relative error, not absolute RPM.
+        check (*range.second - *range.first > .001f, "Strobes lack timing spread");
         e.noteOff (1, 69);
         advance (e, 4800);
         for (int i = 0; i < 8; ++i)
@@ -135,6 +136,74 @@ void profiles()
         }
         e.allOff (1, true);
     }
+}
+
+void couplingAndStrobe()
+{
+    // A disc selector changes the direct signal, never the underlying coil.
+    Patch optical;
+    auto& bank = optical.banks[0];
+    Motor disc, inductive;
+    disc.prepare (0, 48000);
+    inductive.prepare (0, 48000);
+    float difference = 0;
+    for (int n = 0; n < 1000; ++n)
+    {
+        bank[wave] = 1;
+        const auto saw = disc.generate (440, bank, 48000);
+        bank[wave] = 3;
+        const auto m = inductive.generate (440, bank, 48000);
+        check (saw.coil == m.selected, "Optical pickup lost raw M signal");
+        difference += std::abs (saw.selected - saw.coil);
+    }
+    check (difference > 1, "Disc selection ignored");
+
+    for (int src = 0; src < 4; ++src)
+    {
+        Pickups pickups {};
+        pickups[src] = { -.75f, 1 };
+        for (int dst = 0; dst < 4; ++dst)
+            for (float drift : { 0.f, 50.f, 100.f, 200.f })
+            {
+                const float expected = src == dst ? -.75f : std::abs (src - dst) == 1 ? .02f * drift / 100 : 0;
+                check (std::abs (coupledInput (pickups, dst, drift) - expected) < 1.e-6f,
+                       "Adjacent coils, direction or Drift scaling");
+            }
+    }
+    for (int rate : { 44100, 48000, 96000 })
+    {
+        auto responseAt = [rate] (double hz)
+        {
+            Chassis body;
+            body.prepare (float (rate));
+            double energy = 0;
+            for (int n = 0; n < rate; ++n)
+            {
+                const auto y = body.tick (0, float (std::sin (6.283185307179586 * hz * n / rate)));
+                check (body.tick (1, 0) == 0, "Chassis stereo isolation");
+                if (n >= rate / 2) energy += y * y;
+            }
+            return std::sqrt (4 * energy / rate);
+        };
+        check (std::abs (responseAt (110) - 1) < .002 && std::abs (responseAt (95.4) - .707) < .01
+               && std::abs (responseAt (126.83) - .707) < .01, "Chassis centre and Q");
+    }
+    Patch p;
+    p.unison = true;
+    Engine e;
+    e.prepare (48000, p);
+    e.noteOn (1, 69, 1);
+    advance (e, 12000);
+    std::array<RotorState, 8> locked;
+    for (int i = 0; i < 8; ++i) locked[i] = e.rotor (i);
+    advance (e, 12000);
+    for (int i = 0; i < 8; ++i)
+        check (locked[i].turns == e.rotor (i).turns && locked[i].rpm != e.rotor (i).rpm,
+               "Strobe must lock despite pickup drift");
+    e.noteOn (1, 57, 1);
+    advance (e, 1200);
+    for (int i = 0; i < 8; ++i)
+        check (locked[i].turns != e.rotor (i).turns, "Strobe failed to follow pitch change");
 }
 
 void modulation()
@@ -204,12 +273,16 @@ void pickup()
         neutral.tolerances.coilHarmonicSkew = 0;
         auto unity = motor;
         unity.gainTrim = 1;
+        auto sample = [&] (Motor& m)
+        {
+            return m.filterPickup (m.generate (220, bank, 48000).selected, bank, 1, 48000);
+        };
         double diff = 0;
         for (int n = 0; n < 4800; ++n)
         {
-            const float x = motor.tick (220, bank, 1, 48000);
-            diff += std::abs (x - neutral.tick (220, bank, 1, 48000));
-            check (std::abs (x - unity.tick (220, bank, 1, 48000) *
+            const float x = sample (motor);
+            diff += std::abs (x - sample (neutral));
+            check (std::abs (x - sample (unity) *
                    std::pow (10.f, motor.tolerances.gainTrimDb / 20)) < 1.e-6f, "Motor gain trim");
         }
         check (shape < 2 ? diff == 0 : diff > 1, "Pickup bias and optical duty cycle");
@@ -497,6 +570,22 @@ void rotorEditor()
     juce::MidiBuffer events;
     events.addEvent (juce::MidiMessage::noteOn (1, 69, 1.f), 0);
     for (int i = 0; i < 20; ++i) p.processBlock (out, events);
+    timer->timerCallback();
+    auto* scope = panel->findChildWithID ("oscilloscope");
+    check (scope != nullptr, "Missing scope");
+    for (int j = 0; j < 3; ++j)
+    {
+        auto* tab = dynamic_cast<juce::Button*> (scope->findChildWithID ("scope" + juce::String (j)));
+        check (tab != nullptr, "Missing scope source");
+        tab->onClick();
+        check (tab->getToggleState(), "Scope source selection");
+        const auto sweep = scope->createComponentSnapshot ({ 302, 13, 760, 90 });
+        int bright = 0;
+        for (int x = 0; x < sweep.getWidth(); ++x)
+            for (int y = 0; y < sweep.getHeight(); ++y)
+                if (std::abs (y - 45) > 8 && sweep.getPixelAt (x, y).getBrightness() > .65f) ++bright;
+        check (bright > 80, "Flat scope trace");
+    }
     events.addEvent (juce::MidiMessage::noteOff (1, 69), 0);
     for (int i = 0; i < 30; ++i) p.processBlock (out, events);
     auto* bank = panel->findChildWithID ("motorBank");
@@ -529,6 +618,43 @@ void rotorEditor()
                 if (images[i].getPixelAt (x, y) != after.getPixelAt (x, y)) ++changed;
         check (changed > 100, "Rotor face failed to animate during silent brake");
     }
+}
+
+void scopeFifo()
+{
+    Processor p;
+    set (p, "v2_level", 0);
+    set (p, "dco_level", 0);
+    p.prepareToPlay (48000, 513);
+    Processor::ScopeHistory samples {};
+    juce::AudioBuffer<float> audio (2, 513);
+    juce::MidiBuffer midi;
+    midi.addEvent (juce::MidiMessage::noteOn (1, 69, .8f), 0);
+    for (int block = 0; block < 70; ++block)
+    {
+        p.processBlock (audio, midi);
+        check (p.readScope (samples) == 513, "Scope FIFO wrap");
+        float peak = 0;
+        for (int n = 0; n < 513; ++n)
+        {
+            const auto& point = samples[samples.size() - 513 + n];
+            check (point[1] == 0 && point[2] == .5f * (audio.getSample (0, n) + audio.getSample (1, n)),
+                   "Scope isolation and mono sum");
+            peak = std::max (peak, std::abs (point[0]));
+        }
+        check (peak > .001f, "Missing Voice 1 trace");
+    }
+    for (int i = 0; i < 50; ++i) p.processBlock (audio, midi);
+    check (audio.getMagnitude (0, 513) > .01f && p.readScope (samples) == 2048,
+           "Full monitor FIFO interrupted audio");
+    check (p.readScope (samples) == 0, "Scope FIFO failed to drain");
+    set (p, "v1_level", 0);
+    set (p, "v2_level", 100);
+    p.reset();
+    midi.addEvent (juce::MidiMessage::noteOn (1, 69, .8f), 0);
+    p.processBlock (audio, midi);
+    check (p.readScope (samples) == 513 && samples.back()[0] == 0
+           && std::abs (samples.back()[1]) > 1.e-6f, "Missing Voice 2 trace");
 }
 
 void stateAndMono()
@@ -618,6 +744,9 @@ void processorTest (const char* screenshot, const char* second)
     if (screenshot != nullptr)
     {
         std::unique_ptr<juce::AudioProcessorEditor> ui (p.createEditor());
+        for (int i = 0; i < 4; ++i) p.processBlock (out, events);
+        for (auto* c : ui->getChildren())
+            if (auto* timer = dynamic_cast<juce::Timer*> (c)) timer->timerCallback();
         auto capture = [&] (const char* path)
         {
             auto image = ui->createComponentSnapshot (ui->getLocalBounds());
@@ -647,6 +776,7 @@ int main (int argc, char** argv)
     try
     {
         profiles();
+        couplingAndStrobe();
         modulation();
         mechanics();
         pickup();
@@ -654,6 +784,7 @@ int main (int argc, char** argv)
         routingAndDigital();
         allocation();
         rotorEditor();
+        scopeFifo();
         stateAndMono();
         processorTest (argc > 1 ? argv[1] : nullptr, argc > 2 ? argv[2] : nullptr);
         std::cout << "MotorSynthClone checks passed.\n";

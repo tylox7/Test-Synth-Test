@@ -167,6 +167,24 @@ Processor::Trace Processor::lfoHistory (int index) const
     return trace;
 }
 
+int Processor::readScope (ScopeHistory& buffer)
+{
+    const auto read = scopeFifo.read (scopeFifo.getNumReady());
+    const int available = read.blockSize1 + read.blockSize2;
+    const int count = juce::jmin (available, int (buffer.size()));
+    if (count == 0) return 0;
+    if (count < int (buffer.size()))
+        std::move (buffer.begin() + count, buffer.end(), buffer.begin());
+    int skip = available - count;
+    auto out = buffer.end() - count;
+    read.forEach ([&] (int index)
+    {
+        if (skip > 0) --skip;
+        else *out++ = scopeData[index];
+    });
+    return count;
+}
+
 void Processor::handle (const juce::MidiMessage& m)
 {
     const int channel = m.getChannel();
@@ -184,6 +202,9 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
     const int size = audio.getNumSamples();
     auto* left = audio.getWritePointer (0);
     auto* right = audio.getNumChannels() == 2 ? audio.getWritePointer (1) : nullptr;
+    // Reserve once per block. A full monitor FIFO never stalls audio rendering.
+    const auto write = scopeFifo.write (juce::jmin (size, scopeCapacity - 1));
+    const int first = size - write.blockSize1 - write.blockSize2;
     int cursor = 0;
     auto renderTo = [&] (int end)
     {
@@ -192,6 +213,13 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
             const auto sample = engine.next();
             left[cursor] = right != nullptr ? sample.left : sample.mono();
             if (right != nullptr) right[cursor] = sample.right;
+            if (cursor >= first)
+            {
+                const int offset = cursor - first;
+                const int index = offset < write.blockSize1 ? write.startIndex1 + offset
+                                                           : write.startIndex2 + offset - write.blockSize1;
+                scopeData[index] = { engine.bankSignal (0), engine.bankSignal (1), sample.mono() };
+            }
             ++cursor;
             // Downsample the LFO monitors at 60 Hz, independent of host block size.
             historyClock += 60;

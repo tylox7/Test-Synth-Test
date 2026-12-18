@@ -44,11 +44,20 @@ public:
     using Trace = std::array<float, historySize>;
     Trace lfoHistory (int index) const;
 
+    // One audio producer and one editor consumer. Channels are V1, V2, mono output.
+    using ScopeFrame = std::array<float, 3>;
+    using ScopeHistory = std::array<ScopeFrame, 2048>;
+    int readScope (ScopeHistory& historyBuffer);
+    void discardScope() { scopeFifo.read (scopeFifo.getNumReady()); }
+
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
     Patch readPatch() const;
     void handle (const juce::MidiMessage&);
     Engine engine;
+    static constexpr int scopeCapacity = 16384;
+    juce::AbstractFifo scopeFifo { scopeCapacity };
+    std::unique_ptr<ScopeFrame[]> scopeData { new ScopeFrame[scopeCapacity] };
     float rate = 48000;
     std::array<std::array<std::atomic<float>*, count>, 3> values {};
     std::array<std::array<std::atomic<float>*, lfoCount>, 3> lfoValues {};

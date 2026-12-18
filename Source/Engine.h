@@ -112,7 +112,7 @@ struct VoicePath
     float process (float input, const Bank&, float gain, float rate);
 };
 
-// One atomic snapshot per motor. Turns is the slow display phase in [0, 1).
+// One atomic snapshot per motor. Turns tracks strobe error in [0, 1).
 struct RotorState
 {
     float rpm = 0, turns = 0;
@@ -125,6 +125,21 @@ struct MotorTolerances
     float discEccentricityPhase, eccentricityAmount;
     float coilHarmonicSkew, squareDuty, gainTrimDb;
     static MotorTolerances forIndex (int motorIndex);
+};
+
+struct Pickup
+{
+    float selected = 0, coil = 0;
+};
+using Pickups = std::array<Pickup, 4>;
+float coupledInput (const Pickups&, int slot, float driftPercent);
+
+struct Chassis
+{
+    std::array<Filter::Stage, 2> bands {};
+    float g = 0;
+    void prepare (float rate);
+    float tick (int bank, float excitation);
 };
 
 struct Motor : VoicePath
@@ -140,7 +155,8 @@ struct Motor : VoicePath
     int countdown = 0;
     void prepare (int motorIndex, float rate);
     void advanceRotation (float targetHz, const Bank&, float rate);
-    float tick (float target, const Bank&, float gain, float sampleRate);
+    Pickup generate (float target, const Bank&, float rate);
+    float filterPickup (float raw, const Bank&, float gain, float rate);
 };
 
 struct Dco : VoicePath
@@ -176,6 +192,7 @@ public:
     void bend (int channel, int wheel);
     void allOff (int channel, bool immediate);
     Stereo next();
+    float bankSignal (int bank) const { return motorMix[bank]; }
     float dcoEnvelope (int slot) const { return slots[slot].dco.ampEnv.value; }
     float dcoHz (int slot) const { return slots[slot].dco.hz; }
     float lfoValue (int index) const { return lfos[index].output; }
@@ -214,6 +231,8 @@ private:
     std::array<Lfo, 3> lfos {};
     std::array<float, sizeof (targets) / sizeof (Target)> offsets {};
     Stereo dc;
+    Chassis chassis;
+    std::array<float, 2> motorMix {};
     float rate = 48000, smoothing = 0, modSmoothing = 0, dcRate = 0;
     void modulate (std::array<Bank, 3>&, float& cross);
 };
