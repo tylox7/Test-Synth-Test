@@ -1230,9 +1230,17 @@ void stateAndMono()
 void processorTest (const char* screenshot, const char* second)
 {
     Processor p;
-    p.prepareToPlay (48000, 512);
-    juce::AudioBuffer<float> out (2, 512);
     juce::MidiBuffer events;
+    p.prepareToPlay (0, 0);
+    juce::AudioBuffer<float> noBus (0, 64), noFrames (2, 0);
+    events.addEvent (juce::MidiMessage::noteOn (1, 60, 1.f), 0);
+    p.processBlock (noBus, events);
+    check (events.isEmpty(), "Flush without output channels");
+    p.processBlock (noFrames, events);
+    juce::AudioBuffer<float> out (2, 512);
+    p.processBlock (out, events);
+    check (out.getMagnitude (0, 512) > .001f, "MIDI survives a host flush");
+    p.prepareToPlay (48000, 512);
     events.addEvent (juce::MidiMessage::noteOn (1, 60, 1.f), 127);
     p.processBlock (out, events);
     check (events.isEmpty() && out.getMagnitude (0, 127) == 0

@@ -245,7 +245,7 @@ bool Processor::isBusesLayoutSupported (const BusesLayout& buses) const
 
 void Processor::prepareToPlay (double sampleRate, int)
 {
-    rate = float (sampleRate);
+    rate = std::isfinite (sampleRate) && sampleRate > 0 ? float (sampleRate) : 48000.f;
     reset();
 }
 
@@ -334,6 +334,15 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
     bpm.store (float (transport.bpm), std::memory_order_relaxed);
     sequencer.begin (engine, lastPattern, rate, transport);
     const int size = audio.getNumSamples();
+    // Hosts can flush events before activating the output bus. Preserve notes
+    // and releases without touching channel storage or advancing the clock.
+    if (size == 0 || audio.getNumChannels() == 0)
+    {
+        for (const auto event : midi)
+            if (event.numBytes <= 3) handle (event.getMessage());
+        midi.clear();
+        return;
+    }
     auto* left = audio.getWritePointer (0);
     auto* right = audio.getNumChannels() == 2 ? audio.getWritePointer (1) : nullptr;
     // Reserve once per block. A full monitor FIFO never stalls audio rendering.

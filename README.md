@@ -1,5 +1,7 @@
 # MotorSynthClone
 
+Version 1.8.1 statically links the Visual C++ runtime in MSVC builds, uses software rendering for the embedded FL Studio editor and handles startup blocks without output buffers. It keeps the existing VST3 class and parameter IDs.
+
 Version 1.8 adds 24 embedded factory programs and a shared Optical Grit control. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
 
 ## Build on 64-bit Windows
@@ -13,12 +15,12 @@ cmake --build build --config Release --target MotorSynthClone_VST3 --parallel
 
 CMake downloads the JUCE 8.0.4 archive directly from GitHub and checks its SHA-256 hash. JUCE supplies the VST3 SDK. The first configure needs internet access. No separate JUCE checkout, Git installation, Projucer, or VST3 SDK setup is needed.
 
-The finished bundle is at `build\MotorSynthClone_artefacts\Release\VST3\MotorSynthClone.vst3`. The build leaves existing plug-ins untouched.
+The single-file Windows plug-in is at `build\FLStudio\Release\MotorSynthClone.vst3`. The equivalent standard bundle is at `build\MotorSynthClone_artefacts\Release\VST3\MotorSynthClone.vst3`. The build leaves existing plug-ins untouched.
 
 ## Install and play
 
-1. Close your DAW. Copy the entire **MotorSynthClone.vst3** folder into `C:\Program Files\Common Files\VST3\`. Preserve the Contents folder and its subfolders.
-2. Open a 64-bit VST3 host, rescan plug-ins, and load **Rotor Works / MotorSynthClone** on an instrument track.
+1. Close your DAW. Move any old MotorSynthClone.vst3 folder or file outside all plug-in search paths. Extract the ZIP and copy **MotorSynthClone.vst3** into `C:\Program Files\Common Files\VST3\`. Use only one copy. The Windows download contains a single file. If using the GitHub Actions bundle instead, keep its entire Contents folder intact.
+2. In FL Studio, go to **Options → Manage plugins**. Enable **Verify plugins**, **Rescan previously verified plugins** and **Rescan plugins with errors**, then click **Find installed plugins**. Open **MotorSynthClone** as a generator in a new project before opening an existing session.
 3. Route MIDI to the track. Play a bass line on the opening Unison preset, or select program 10 and hold a four-note chord. Motors 01–04 show Voice 1 and motors 05–08 show Voice 2. Each pair follows the same note.
 4. Drag knobs vertically or horizontally. Double-click a knob to restore its default. Select a waveform or filter by clicking its button. Drag the bottom-right corner to resize.
 
@@ -193,3 +195,7 @@ The GitHub Actions workflow builds a native x64 VST3 with Visual Studio 2022. Th
 Rotor Works is placeholder vendor metadata. Choose your own vendor name, bundle identifier, manufacturer code and plug-in code before public release. Changing plug-in codes may break recall of previous sessions.
 
 Review the [JUCE 8.0.4 licence](https://github.com/juce-framework/JUCE/blob/8.0.4/LICENSE.md) and the [bundled VST3 SDK terms](https://github.com/juce-framework/JUCE/blob/8.0.4/modules/juce_audio_processors/format_types/VST3_SDK/LICENSE.txt) before distribution.
+
+## Windows load regression tests
+
+Configure with `-DMOTOR_TESTS=ON`, build the full Release solution, then run `ctest --test-dir build -C Release --output-on-failure`. The MSVC suite loads the VST3 from both locations, connects the component and controller, activates audio and attaches the editor twice to separate Win32 windows. The test executable's FL prefix selects JUCE's FL Studio code paths. This is a small native test host and does not run Image-Line's wrapper.

@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
-project(MotorSynthClone VERSION 1.8.0 LANGUAGES C CXX)
+project(MotorSynthClone VERSION 1.8.1 LANGUAGES C CXX)
+
+# A DAW may have no VC++ redistributable, or may have loaded an older one.
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "MotorSynthClone requires a 64-bit toolchain. For Visual Studio use -A x64.")
@@ -47,6 +52,16 @@ target_compile_definitions(MotorSynthClone PUBLIC
 target_link_libraries(MotorSynthClone PRIVATE juce::juce_audio_processors
     PUBLIC juce::juce_recommended_config_flags)
 
+if(WIN32)
+    # Windows hosts can also load this VST3 directly as a single file.
+    set(flat_vst3_dir "${CMAKE_BINARY_DIR}/FLStudio/$<CONFIG>")
+    set(flat_vst3 "${flat_vst3_dir}/MotorSynthClone.vst3")
+    add_custom_command(TARGET MotorSynthClone_VST3 POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${flat_vst3_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:MotorSynthClone_VST3>" "${flat_vst3}" VERBATIM)
+endif()
+
 option(MOTOR_TESTS "Build offline engine and processor checks" OFF)
 if(MOTOR_TESTS)
     enable_testing()
@@ -55,6 +70,18 @@ if(MOTOR_TESTS)
     target_compile_definitions(MotorTests PRIVATE JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1)
     target_link_libraries(MotorTests PRIVATE MotorSynthClone)
     add_test(NAME MotorTests COMMAND MotorTests)
+    if(WIN32 AND MSVC)
+        # The FL prefix exercises JUCE 8.0.4's FruityLoops host-specific paths.
+        add_executable(FLPluginLoadTests Tests/WindowsLoad.cpp)
+        target_compile_features(FLPluginLoadTests PRIVATE cxx_std_17)
+        target_include_directories(FLPluginLoadTests PRIVATE
+            "${juce_SOURCE_DIR}/modules/juce_audio_processors/format_types/VST3_SDK")
+        target_link_libraries(FLPluginLoadTests PRIVATE user32 ole32)
+        add_dependencies(FLPluginLoadTests MotorSynthClone_VST3)
+        add_test(NAME LoadBundle COMMAND FLPluginLoadTests "$<TARGET_FILE:MotorSynthClone_VST3>")
+        add_test(NAME LoadSingleFile COMMAND FLPluginLoadTests "${flat_vst3}")
+        set_tests_properties(LoadBundle LoadSingleFile PROPERTIES TIMEOUT 45)
+    endif()
 endif()
 
 # Some LLVM-MinGW SDKs omit this UI Automation enum. MSVC has it.

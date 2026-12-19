@@ -33,7 +33,10 @@ void frame (Graphics& g, Rectangle<float> r, Colour ink)
     g.fillRoundedRectangle (r.reduced (2), 6);
     static const Image grain = []
     {
-        Image tile (Image::RGB, 128, 128, false);
+        // This tile lives across editor reopenings. Keep it independent of
+        // the window's Direct2D device and map the pixels only once.
+        Image tile (Image::RGB, 128, 128, false, SoftwareImageType());
+        Image::BitmapData pixels (tile, Image::BitmapData::writeOnly);
         Random rng (7919);
         for (int row = 0; row < tile.getHeight(); ++row)
         {
@@ -41,7 +44,7 @@ void frame (Graphics& g, Rectangle<float> r, Colour ink)
             for (int col = 0; col < tile.getWidth(); ++col)
             {
                 const auto v = uint8 (brush + rng.nextInt (100));
-                tile.setPixelAt (col, row, Colour (v, v, v));
+                pixels.setPixelColour (col, row, Colour (v, v, v));
             }
         }
         return tile;
@@ -1041,6 +1044,21 @@ Editor::Editor (Processor& p) : AudioProcessorEditor (p), panel (std::make_uniqu
 }
 
 Editor::~Editor() = default;
+
+#if JUCE_WINDOWS
+void Editor::parentHierarchyChanged()
+{
+    AudioProcessorEditor::parentHierarchyChanged();
+    // The VST3 wrapper creates a fresh native peer on each attach. Select
+    // GDI before the first paint in FL and its plugin bridge only.
+    if (auto* peer = getPeer(); peer != nullptr && juce::PluginHostType().isFruityLoops())
+    {
+        const int software = peer->getAvailableRenderingEngines().indexOf ("Software Renderer");
+        if (software >= 0 && peer->getCurrentRenderingEngine() != software)
+            peer->setCurrentRenderingEngine (software);
+    }
+}
+#endif
 
 void Editor::resized()
 {
