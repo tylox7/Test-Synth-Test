@@ -346,6 +346,53 @@ void pickup()
     }
 }
 
+void pickupGrit()
+{
+    PickupModel a, b;
+    a.prepare (0, 48000);
+    b.prepare (1, 48000);
+    check (a.reflectivity != b.reflectivity && a.rise > a.fall, "Optical tolerances and detector polarity");
+    const auto t = MotorTolerances::forIndex (0);
+    for (int shape = 0; shape < 4; ++shape)
+    {
+        a.reset();
+        auto copy = a, clean = a, raw = a;
+        double difference = 0, change = 0, second = 0, third = 0;
+        std::array<float, 200> previous {};
+        for (int i = 0; i < 4000; ++i)
+        {
+            const float phase = (i % 200) / 200.f;
+            const auto x = a.read (phase, .005f, 240, shape, t, 1);
+            const auto same = copy.read (phase, .005f, 240, shape, t, 1);
+            const auto y = clean.read (phase, .005f, 240, shape, t, 0);
+            check (x.selected == same.selected && std::isfinite (x.selected), "Repeatable pickup grit");
+            check (x.coil == raw.read (phase, .005f, 240, 3, t, 1).selected, "Grit missing on hidden coil");
+            difference += std::abs (x.selected - y.selected);
+            if (i >= 200) change += std::abs (x.selected - previous[i % 200]);
+            previous[i % 200] = x.selected;
+            if (shape == 0)
+            {
+                check (std::abs (y.selected - std::sin (6.283185307179586 * phase)) < 1.e-6, "Clean sine");
+                second += x.selected * std::cos (12.566370614359172 * phase);
+                third += x.selected * std::sin (18.84955592153876 * phase);
+            }
+        }
+        check (difference > 30 && change > .2, "Grit depth or revolution variation");
+        if (shape == 0) check (std::abs (second) > 20 && std::abs (third) > 20, "Detector harmonics");
+    }
+    // The 12-contact arc train fades away at high RPM. At exactly Fs/8 the
+    // saturated pole series must contain no DC or Nyquist component.
+    a.reset();
+    double dc = 0, nyquist = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        const float v = a.read (i / 8.f, .125f, 6000, 3, t, 1).coil;
+        dc += v;
+        nyquist += i % 2 ? v : -v;
+    }
+    check (std::abs (dc) < .0001 && std::abs (nyquist) < .0001, "High-RPM magnetic band limit");
+}
+
 void sound()
 {
     check (response (0, 4000) < .005 && response (0, 100) > .99, "24 dB low-pass");
@@ -659,6 +706,72 @@ void set (Processor& p, const juce::String& id, float value)
     parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
 }
 
+void factoryPrograms()
+{
+    Processor p;
+    p.prepareToPlay (48000, 256);
+    auto value = [&] (const char* id) { return p.state.getRawParameterValue (id)->load(); };
+    auto* grit = p.state.getParameter ("opticalGrit");
+    check (grit && grit->isAutomatable() && grit->getParameterIndex() == 127
+           && grit->getDefaultValue() == .35f && value ("opticalGrit") == .35f, "Grit registration");
+    check (p.getNumPrograms() == 24 && p.getCurrentProgram() == 0 && ! p.isProgramEdited(), "Factory startup");
+    juce::StringArray names;
+    juce::AudioBuffer<float> audio (2, 256);
+    juce::MidiBuffer midi;
+    for (int i = 0; i < 24; ++i)
+    {
+        p.setCurrentProgram (i);
+        const auto name = p.getProgramName (i);
+        check (p.getCurrentProgram() == i && name.isNotEmpty() && ! names.contains (name), "Factory identity");
+        names.add (name);
+        check (value ("arpOn") == (i >= 18 ? 1.f : 0.f), "Arp enable");
+        check (value ("voiceMode") == (i < 6 || (i >= 12 && i < 18) ? 1.f : 0.f), "Category allocation");
+        if (i >= 6 && i < 12) check (value ("lfo1_target") == panTarget, "Ambient pan orbit");
+
+        std::vector<float> original;
+        for (auto* parameter : p.getParameters())
+        {
+            original.push_back (parameter->getValue());
+            parameter->setValueNotifyingHost (original.back() > .5f ? 0.f : 1.f);
+        }
+        check (p.isProgramEdited(), "Edited marker");
+        p.setCurrentProgram (i);
+        check (! p.isProgramEdited(), "Factory reload");
+        for (auto* parameter : p.getParameters())
+            check (parameter->getValue() == original[size_t (parameter->getParameterIndex())], "Incomplete snapshot");
+
+        p.reset();
+        for (int note : { 50, 57, 60 }) midi.addEvent (juce::MidiMessage::noteOn (1, note, .8f), 0);
+        float peak = 0;
+        for (int block = 0; block < 100; ++block)
+        {
+            p.processBlock (audio, midi);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int n = 0; n < audio.getNumSamples(); ++n)
+                {
+                    const auto v = audio.getSample (ch, n);
+                    check (std::isfinite (v) && std::abs (v) < 1, "Factory overload");
+                    peak = std::max (peak, std::abs (v));
+                }
+        }
+        check (peak > .001f, "Silent program");
+    }
+    p.changeProgramName (23, "Custom Strobe");
+    set (p, "opticalGrit", .4125f);
+    juce::MemoryBlock saved;
+    p.getStateInformation (saved);
+    p.setCurrentProgram (2);
+    p.changeProgramName (23, {});
+    p.setStateInformation (saved.getData(), int (saved.getSize()));
+    check (p.getCurrentProgram() == 23 && p.getProgramName (23) == "Custom Strobe" && p.isProgramEdited()
+           && value ("opticalGrit") == .4125f, "Edited program recall");
+    p.changeProgramName (23, {});
+    p.setCurrentProgram (-1);
+    p.setCurrentProgram (24);
+    check (p.getProgramName (23) == names[23] && p.getCurrentProgram() == 23
+           && p.getProgramName (24).isEmpty(), "Program range and alias reset");
+}
+
 void hostClock()
 {
     struct Clock final : juce::AudioPlayHead
@@ -668,6 +781,7 @@ void hostClock()
     } clock;
     Processor p;
     set (p, "arpOn", 1);
+    set (p, "voiceMode", 0);
     set (p, "arpTempo", 60);
     set (p, "arpRate", 7); // dotted sixteenth at 150 BPM = 7200 samples
     set (p, "seq1Ratchet", 2);
@@ -873,6 +987,20 @@ void rotorEditor()
     set (p, "arpMode", 4);
     check (pitch->isVisible(), "Sequencer pitch controls");
     set (p, "arpMode", 0);
+    auto* prev = dynamic_cast<juce::Button*> (panel->findChildWithID ("presetPrev"));
+    auto* next = dynamic_cast<juce::Button*> (panel->findChildWithID ("presetNext"));
+    auto* display = panel->findChildWithID ("presetDisplay");
+    auto* trim = dynamic_cast<juce::Slider*> (panel->findChildWithID ("opticalGrit"));
+    check (prev && next && display && trim, "Factory controls");
+    prev->onClick();
+    check (p.getCurrentProgram() == 23 && display->getTitle() == p.getProgramName (23), "Previous program wrap");
+    next->onClick();
+    check (p.getCurrentProgram() == 0 && std::abs (trim->getValue() - .35) < .0001, "Next and grit binding");
+    trim->setValue (.77, juce::sendNotificationSync);
+    check (std::abs (p.state.getRawParameterValue ("opticalGrit")->load() - .77f) < .0001f, "Grit gesture");
+    p.setCurrentProgram (0);
+    for (auto id : { "v1_ampR", "v2_ampR", "dco_ampR" }) set (p, id, 2);
+    for (auto id : { "v1_brake", "v2_brake" }) set (p, id, 2000);
     int position = 74;
     for (auto spec : { crosstalkSpec, chassisSpec, distortionSpecs[0], distortionSpecs[1] })
     {
@@ -1010,7 +1138,7 @@ void scopeFifo()
 void stateAndMono()
 {
     Processor p, mono;
-    check (p.getParameters().size() == 127, "Host parameter count");
+    check (p.getParameters().size() == 128, "Host parameter count");
     juce::AudioBuffer<float> stereo (2, 512), single (1, 512);
     juce::MidiBuffer events;
     auto buses = mono.getBusesLayout();
@@ -1054,7 +1182,7 @@ void stateAndMono()
     for (int i = tree.getNumChildren(); --i >= 0;)
     {
         const auto id = tree.getChild (i).getProperty ("id").toString();
-        if (id.startsWith ("motor") || id.startsWith ("seq") || id.startsWith ("arp") || id.endsWith ("DistType"))
+        if (id == "opticalGrit" || id.startsWith ("motor") || id.startsWith ("seq") || id.startsWith ("arp") || id.endsWith ("DistType"))
             tree.removeChild (i, nullptr);
     }
     check (tree.getNumChildren() == 78, "1.5 state shape");
@@ -1075,7 +1203,7 @@ void stateAndMono()
     juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), legacy);
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
     auto value = [&] (const char* id) { return p.state.getRawParameterValue (id)->load(); };
-    check (value ("arpOn") == 0 && value ("voice2DistType") == 0 && value ("seq8Ratchet") == 0,
+    check (value ("opticalGrit") == 0 && value ("arpOn") == 0 && value ("voice2DistType") == 0 && value ("seq8Ratchet") == 0,
            "Legacy bypass settings");
     check (value ("crosstalkAmount") == .25f && value ("chassisResonance") == .35f
            && value ("voice1Distortion") == 0 && value ("voice2Distortion") == 0, "Legacy effect defaults");
@@ -1132,6 +1260,7 @@ void processorTest (const char* screenshot, const char* second)
 
     if (screenshot != nullptr)
     {
+        p.setCurrentProgram (0);
         std::unique_ptr<juce::AudioProcessorEditor> ui (p.createEditor());
         for (int i = 0; i < 4; ++i) p.processBlock (out, events);
         for (auto* c : ui->getChildren())
@@ -1170,6 +1299,8 @@ int main (int argc, char** argv)
         modulation();
         mechanics();
         pickup();
+        pickupGrit();
+        factoryPrograms();
         sound();
         circuitsAndMotion();
         patternTiming();

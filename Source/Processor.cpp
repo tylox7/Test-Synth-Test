@@ -135,12 +135,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
         choice (stepID (i, "Ratchet"), prefix + "Ratchet", { "1x", "2x", "3x", "4x" });
         choice (stepID (i, "Pitch"), prefix + "Semitones", pitches, 12 + sequence[i]);
     }
+    add (gritSpec.id, gritSpec.name, gritSpec, gritSpec.initial);
     return result;
 }
 
 Processor::Processor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      state (*this, nullptr, "MotorSynthClone", layout())
+      state (*this, nullptr, "MotorSynthClone", layout()), factory (state)
 {
     defaults = state.copyState();
     for (int i = 0; i < 3; ++i)
@@ -162,6 +163,7 @@ Processor::Processor()
     arpGate = raw (gateSpec.id);
     arpTempo = raw (tempoSpec.id);
     modeValue = state.getRawParameterValue ("voiceMode");
+    gritValue = raw (gritSpec.id);
     widthValue = state.getRawParameterValue (widthSpec.id);
     for (int i = 0; i < 8; ++i) panValues[i] = state.getRawParameterValue (panSpecs[i].id);
     splitValue = state.getRawParameterValue ("routing");
@@ -171,7 +173,25 @@ Processor::Processor()
     chassisValue = state.getRawParameterValue (chassisSpec.id);
     for (int i = 0; i < 2; ++i)
         distortionValues[i] = state.getRawParameterValue (distortionSpecs[i].id);
+    factory.recall (0);
     reset();
+}
+
+void Processor::setCurrentProgram (int index)
+{
+    if (! juce::isPositiveAndBelow (index, getNumPrograms())) return;
+    programRevision.fetch_add (1);
+    factory.recall (index);
+    program.store (index);
+    programRevision.fetch_add (1);
+    updateHostDisplay (ChangeDetails().withProgramChanged (true));
+}
+
+void Processor::changeProgramName (int index, const juce::String& newName)
+{
+    if (! juce::isPositiveAndBelow (index, getNumPrograms())) return;
+    factory.rename (index, newName);
+    updateHostDisplay (ChangeDetails().withProgramChanged (true).withNonParameterStateChanged (true));
 }
 
 Patch Processor::readPatch() const
@@ -186,6 +206,7 @@ Patch Processor::readPatch() const
     }
     for (int i = 0; i < 2; ++i) p.fuzz[i] = circuitValues[i]->load() > .5f;
     p.unison = modeValue->load() >= .5f;
+    p.opticalGrit = gritValue->load();
     p.motorStereoWidth = widthValue->load();
     for (int i = 0; i < 8; ++i) p.motorPan[i] = panValues[i]->load();
     p.split = splitValue->load();
@@ -231,6 +252,7 @@ void Processor::prepareToPlay (double sampleRate, int)
 void Processor::reset()
 {
     engine.prepare (rate, readPatch());
+    lastPattern = readPattern();
     sequencer = {};
     stepIndex.store (-1);
     bpm.store (0);
@@ -284,7 +306,19 @@ void Processor::handle (const juce::MidiMessage& m)
 void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
-    engine.setPatch (readPatch());
+    // A UI recall may span a block boundary. Keep the preceding complete
+    // patch for that block instead of mixing two partially loaded programs.
+    const auto revision = programRevision.load();
+    if ((revision & 1u) == 0)
+    {
+        const auto patch = readPatch();
+        const auto pattern = readPattern();
+        if (revision == programRevision.load())
+        {
+            engine.setPatch (patch);
+            lastPattern = pattern;
+        }
+    }
     Transport transport;
     if (auto* playHead = getPlayHead())
         if (auto position = playHead->getPosition())
@@ -298,7 +332,7 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
             }
         }
     bpm.store (float (transport.bpm), std::memory_order_relaxed);
-    sequencer.begin (engine, readPattern(), rate, transport);
+    sequencer.begin (engine, lastPattern, rate, transport);
     const int size = audio.getNumSamples();
     auto* left = audio.getWritePointer (0);
     auto* right = audio.getNumChannels() == 2 ? audio.getWritePointer (1) : nullptr;
@@ -354,7 +388,10 @@ void Processor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer&
 
 void Processor::getStateInformation (juce::MemoryBlock& destination)
 {
-    if (auto xml = state.copyState().createXml()) copyXmlToBinary (*xml, destination);
+    auto tree = state.copyState();
+    tree.setProperty ("program", program.load(), nullptr);
+    factory.saveNames (tree);
+    if (auto xml = tree.createXml()) copyXmlToBinary (*xml, destination);
 }
 
 void Processor::setStateInformation (const void* data, int bytes)
@@ -370,14 +407,21 @@ void Processor::setStateInformation (const void* data, int bytes)
                 const auto id = original.getProperty ("id");
                 if (tree.getChildWithProperty ("id", id).isValid()) continue;
                 auto entry = original.createCopy();
-                if (id.toString() == "routing" || id.toString() == "dco_level")
+                if (id.toString() == "routing" || id.toString() == "dco_level" || id.toString() == gritSpec.id)
                     entry.setProperty ("value", 0.f, nullptr);
                 // Preserve the old Mixed (mono) and hard Split placements.
                 if (id.toString() == widthSpec.id)
                     entry.setProperty ("value", tree.getChildWithProperty ("id", "routing").getProperty ("value", 0.f), nullptr);
                 tree.appendChild (entry, nullptr);
             }
+            // Restore the edited state verbatim. Recalling the factory patch
+            // here would discard the adjustments saved by the host.
+            factory.restoreNames (tree);
+            programRevision.fetch_add (1);
             state.replaceState (tree);
+            program.store (juce::jlimit (0, getNumPrograms() - 1, int (tree.getProperty ("program", 0))));
+            programRevision.fetch_add (1);
+            updateHostDisplay (ChangeDetails().withProgramChanged (true));
         }
 }
 

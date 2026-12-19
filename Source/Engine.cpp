@@ -61,7 +61,123 @@ float oscillator (int shape, float phase, float dt, float duty = .5f, float skew
     sum += skew * (fundamental * fundamental - .5f) * std::clamp ((.49f - 2 * dt) * 12.5f, 0.f, 1.f);
     return .68f * sum;
 }
+
+// Project the saturated pole waveform onto partials once, outside rendering.
+// This avoids aliasing from applying the nonlinearity to a sampled M signal.
+struct PickupTables
+{
+    static constexpr int partials = 32, phases = 32;
+    std::array<float, partials> sine {}, cosine {};
+    std::array<std::array<float, PickupModel::taps>, phases> pulses {};
+
+    PickupTables()
+    {
+        constexpr int points = 512;
+        for (int i = 0; i < points; ++i)
+        {
+            const float phase = float (i) / points;
+            const float raw = oscillator (3, phase, 0);
+            // Unequal positive and negative pole headroom. Omit the DC bin.
+            const float flux = .78f * std::tanh (2.7f * raw + .38f);
+            for (int j = 0; j < partials; ++j)
+            {
+                const float a = 2 * pi * (j + 1) * phase;
+                sine[j] += (2.f / points) * flux * std::sin (a);
+                cosine[j] += (2.f / points) * flux * std::cos (a);
+            }
+        }
+        // Fractional-delay Blackman-windowed bandpass impulses for brush arcs.
+        // Both cutoffs are below Nyquist, with room for the window transition.
+        for (int i = 0; i < phases; ++i)
+            for (int j = 0; j < PickupModel::taps; ++j)
+            {
+                const float x = j - 11 - float (i) / phases;
+                const float a = pi * x / 12;
+                const float window = .42f + .5f * std::cos (a) + .08f * std::cos (2 * a);
+                pulses[i][j] = window * (x == 0 ? .56f :
+                    (std::sin (.74f * pi * x) - std::sin (.18f * pi * x)) / (pi * x));
+            }
+    }
+};
+
+const PickupTables pickupTables;
 }
+
+void PickupModel::prepare (int index, float rate)
+{
+    uint32_t calibration = 0xfa71c5u + 0x9e3779b9u * uint32_t (index + 1);
+    for (auto& cell : reflectivity) cell = randomBipolar (calibration);
+    initialSeed = calibration;
+    rise = -std::expm1 (-1 / (rate * .000014f));
+    fall = -std::expm1 (-1 / (rate * .000048f));
+    reset();
+}
+
+void PickupModel::reset()
+{
+    sparks = {};
+    head = 0;
+    seed = initialSeed;
+    photo = cycle = 0;
+}
+
+Pickup PickupModel::read (float phase, float dt, float hz, int shape,
+                          const MotorTolerances& t, float grit)
+{
+    const float dryCoil = oscillator (3, phase, dt, .5f, t.coilHarmonicSkew);
+    const float cell = phase * segments;
+    const int index = std::min (segments - 1, int (cell));
+    const float frac = cell - index;
+    const float sweep = dt * segments;
+    // Shaft travel, independent of note events and pickup selection.
+    if (phase < dt) cycle = randomBipolar (seed);
+    if (sweep > frac && sweep < .48f)
+    {
+        const float strength = randomBipolar (seed) * (.07f + .26f * hz / (hz + 380))
+                             * std::min (1.f, (.48f - sweep) * 8);
+        const int offset = int ((1 - frac / sweep) * PickupTables::phases);
+        const auto& pulse = pickupTables.pulses[std::clamp (offset, 0, PickupTables::phases - 1)];
+        for (int j = 0; j < taps; ++j) sparks[(head + j) % taps] += strength * pulse[j];
+    }
+    const float spark = sparks[head];
+    sparks[head] = 0;
+    head = (head + 1) % taps;
+    float coil = dryCoil;
+    if (grit > 0)
+    {
+        const float a = 2 * pi * phase, sn = std::sin (a), cs = std::cos (a);
+        float s = sn, c = cs, flux = 0;
+        for (int i = 0; i < PickupTables::partials && (i + 1) * dt < .49f; ++i)
+        {
+            const float fade = std::min (1.f, (.49f - (i + 1) * dt) * 12.5f);
+            flux += fade * (s * pickupTables.sine[i] + c * pickupTables.cosine[i]);
+            const float next = s * cs + c * sn;
+            c = c * cs - s * sn;
+            s = next;
+        }
+        coil += grit * (.88f * (flux - dryCoil) + spark);
+    }
+    if (shape == 3) return { coil, coil };
+
+    // Interpolate the irregular disc markings across the illuminated spot.
+    const float mix = frac * frac * (3 - 2 * frac);
+    const float texture = reflectivity[index] + mix * (reflectivity[(index + 1) % segments] - reflectivity[index]);
+    const float detail = grit * std::clamp ((.41f - sweep) * 6.f, 0.f, 1.f);
+    const float duty = t.squareDuty + detail * (.012f * cycle + .008f * reflectivity[6]);
+    const float raw = oscillator (shape, phase, dt, duty);
+    float optical = raw * (1 + detail * (.17f * texture + .025f * cycle));
+    if (shape == 0)
+    {
+        // Biased cubic detector characteristic with DC removed. Fade each
+        // added harmonic independently before it can fold above Nyquist.
+        const float second = (raw * raw - .5f) * std::clamp ((.48f - 2 * dt) * 10, 0.f, 1.f);
+        const float third = raw * (.75f - raw * raw) * std::clamp ((.48f - 3 * dt) * 10, 0.f, 1.f);
+        optical += grit * (.26f * second + .45f * third);
+    }
+    photo += (optical - photo) * (optical > photo ? rise : fall);
+    return { optical + grit * (photo - optical), coil };
+}
+
 
 Patch::Patch()
 {
@@ -159,6 +275,7 @@ void Motor::prepare (int motorIndex, float rate)
 {
     *this = {};
     tolerances = MotorTolerances::forIndex (motorIndex);
+    pickup.prepare (motorIndex, rate);
     pitchRatio = std::exp2 (tolerances.staticPitchOffsetCents / 1200);
     gainTrim = std::exp2 (tolerances.gainTrimDb / 6.0206f);
     seed = 0x6458a9c3u + 0x9e3779b9u * (uint32_t (motorIndex) + 1u);
@@ -220,17 +337,15 @@ void Motor::advanceRotation (float targetHz, const Bank& p, float rate)
     rotor.turns = float (displayTurns);
 }
 
-Pickup Motor::generate (float target, const Bank& p, float rate)
+Pickup Motor::generate (float target, const Bank& p, float rate, float grit)
 {
     advanceRotation (target, p, rate);
     const float hz = rotor.hz();
     const float phase = float (rotorPhase), dt = hz / rate;
     const float scale = (1 + wobble) * std::min (1.f, hz / 12);
     // The coil remains live behind an optical disc, even while coasting.
-    const float coil = scale * oscillator (3, phase, dt, .5f, tolerances.coilHarmonicSkew);
-    const int shape = int (p[wave]);
-    const float raw = shape == 3 ? coil : scale * oscillator (shape, phase, dt, tolerances.squareDuty);
-    return { raw, coil };
+    const auto signal = pickup.read (phase, dt, hz, int (p[wave]), tolerances, grit);
+    return { scale * signal.selected, scale * signal.coil };
 }
 
 float coupledInput (const Pickups& bank, int slot, float crosstalkAmount)
@@ -633,6 +748,7 @@ void Engine::allOff (int channel, bool immediate)
                 static_cast<VoicePath&> (m) = {};
                 m.currentRPM = m.rotorPhase = m.displayTurns = 0;
                 m.rotor = {};
+                m.pickup.reset();
             }
             const auto noiseSeed = s.dco.seed;
             s.dco = {};
@@ -701,6 +817,7 @@ Stereo Engine::next()
     };
     smoothAmount (current.motorStereoWidth, goal.motorStereoWidth);
     for (int i = 0; i < 8; ++i) smoothAmount (current.motorPan[i], goal.motorPan[i]);
+    smoothAmount (current.opticalGrit, goal.opticalGrit);
     smoothAmount (current.crosstalkAmount, goal.crosstalkAmount);
     smoothAmount (current.chassisResonance, goal.chassisResonance);
     for (int i = 0; i < 2; ++i) smoothAmount (current.distortion[i], goal.distortion[i]);
@@ -765,7 +882,7 @@ Stereo Engine::next()
             const float attraction = (n > 0 ? pull (shafts[n - 1]) : 0)
                                    + (n < 3 ? pull (shafts[n + 1]) : 0);
             const float target = pitch * (1 + .003f * current.crosstalkAmount * attraction);
-            pickups[n] = m.generate (s.gated ? target : 0, p, rate);
+            pickups[n] = m.generate (s.gated ? target : 0, p, rate, current.opticalGrit);
             const float accelerationSpike = std::max (0.f, float (m.currentRPM - previousRPM));
             torque.left += accelerationSpike * s.gain * gains[n].left;
             torque.right += accelerationSpike * s.gain * gains[n].right;

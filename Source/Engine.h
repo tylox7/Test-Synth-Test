@@ -54,6 +54,7 @@ inline constexpr Spec distortionSpecs[] {
     { "voice2Distortion", "Voice 2 Distortion", "%", 0, 1, .5f, 0 }
 };
 
+inline constexpr Spec gritSpec { "opticalGrit", "Optical Grit", "%", 0, 1, .5f, .35f };
 inline constexpr Spec widthSpec { "motorStereoWidth", "Motor Stereo Width", "%", 0, 1, .5f, .75f };
 inline constexpr Spec panSpecs[] {
     { "motor1Pan", "Motor 1 Pan", "pan", -1, 1, 0, -.8f },
@@ -103,6 +104,7 @@ struct Patch
     std::array<LfoSettings, 3> lfos {{{ 0, .5f, 0, 0 }, { 1, 2, 0, 0 }, { 0, 5, 0, 0 }}};
     bool unison = false;
     std::array<bool, 2> fuzz {};
+    float opticalGrit = gritSpec.initial;
     float split = 0, motorStereoWidth = widthSpec.initial;
     std::array<float, 8> motorPan {};
     float cross = crossSpec.initial, master = masterSpec.initial;
@@ -194,9 +196,23 @@ private:
     float dryPower = 0, wetPower = 0;
 };
 
+struct PickupModel
+{
+    static constexpr int segments = 12, taps = 24;
+    std::array<float, segments> reflectivity {};
+    std::array<float, taps> sparks {};
+    uint32_t seed = 0, initialSeed = 0;
+    float rise = 0, fall = 0, photo = 0, cycle = 0;
+    int head = 0;
+    void prepare (int index, float rate);
+    void reset();
+    Pickup read (float phase, float dt, float hz, int shape, const MotorTolerances&, float grit);
+};
+
 struct Motor : VoicePath
 {
     MotorTolerances tolerances {};
+    PickupModel pickup;
     double rotorPhase = 0, displayTurns = 0, currentRPM = 0;
     float pitchRatio = 1, gainTrim = 1;
     float lastTimeMs = 0, slew = 0;
@@ -207,7 +223,7 @@ struct Motor : VoicePath
     int countdown = 0;
     void prepare (int motorIndex, float rate);
     void advanceRotation (float targetHz, const Bank&, float rate);
-    Pickup generate (float target, const Bank&, float rate);
+    Pickup generate (float target, const Bank&, float rate, float grit = gritSpec.initial);
     float filterPickup (float raw, const Bank&, float gain, float rate);
 };
 

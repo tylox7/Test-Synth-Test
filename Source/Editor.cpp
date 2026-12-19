@@ -138,6 +138,88 @@ private:
     Colour accent;
 };
 
+class PresetDisplay final : public Button
+{
+public:
+    explicit PresetDisplay (Processor& p) : Button ("Factory presets"), processor (p)
+    {
+        setComponentID ("presetDisplay");
+        setTooltip ("Select a factory preset. An asterisk indicates an edited sound.");
+        onClick = [this] { openBank(); };
+        refresh();
+    }
+
+    void refresh()
+    {
+        const auto index = processor.getCurrentProgram();
+        const auto title = processor.getProgramName (index);
+        const bool edited = processor.isProgramEdited();
+        if (index == current && title == patchName && edited == changed) return;
+        current = index;
+        changed = edited;
+        patchName = title;
+        setTitle (title);
+        repaint();
+    }
+
+    void paintButton (Graphics& g, bool over, bool down) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1);
+        g.setColour (over || down ? amber : rim);
+        g.fillRoundedRectangle (r, 6);
+        g.setColour (glass);
+        g.fillRoundedRectangle (r.reduced (1), 5);
+        g.setColour (phosphor.withAlpha (.07f));
+        for (int y = 4; y < getHeight() - 3; y += 3)
+            g.drawHorizontalLine (y, 5, r.getRight() - 4);
+        label (g, String (current + 1).paddedLeft ('0', 2), { 3, 0, 35, getHeight() }, 16, amber);
+        g.setColour (rim);
+        g.drawVerticalLine (37, 7, r.getBottom() - 6);
+        label (g, patchName + (changed ? " *" : ""), { 47, 0, getWidth() - 72, getHeight() },
+               16, phosphor, Justification::centredLeft);
+        const float x = r.getRight() - 15, y = r.getCentreY();
+        g.setColour (amber);
+        Path arrow;
+        arrow.addTriangle (x - 5, y - 2, x + 5, y - 2, x, y + 3);
+        g.fillPath (arrow);
+    }
+
+private:
+    void openBank()
+    {
+        constexpr const char* groups[] { "Cyberpunk & Hardstyle Bass", "Ambient Drones & Pads",
+                                         "Industrial Leads", "Rhythmic Arps & Sequences" };
+        auto style = std::make_shared<LookAndFeel_V4>();
+        style->setColour (PopupMenu::backgroundColourId, dark);
+        style->setColour (PopupMenu::textColourId, white);
+        style->setColour (PopupMenu::highlightedBackgroundColourId, rim);
+        style->setColour (PopupMenu::highlightedTextColourId, brass);
+        PopupMenu menu;
+        menu.setLookAndFeel (style.get());
+        for (int group = 0; group < 4; ++group)
+        {
+            PopupMenu sounds;
+            sounds.setLookAndFeel (style.get());
+            for (int i = group * 6; i < group * 6 + 6; ++i)
+                sounds.addItem (i + 1, processor.getProgramName (i), true, i == current);
+            menu.addSubMenu (groups[group], sounds, true, Image(), current / 6 == group);
+        }
+        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (this).withMinimumWidth (getWidth()),
+                            [safe = Component::SafePointer<PresetDisplay> (this), style] (int selection)
+        {
+            if (safe && selection > 0)
+            {
+                safe->processor.setCurrentProgram (selection - 1);
+                safe->refresh();
+            }
+        });
+    }
+    Processor& processor;
+    int current = -1;
+    bool changed = false;
+    String patchName;
+};
+
 class Dial final : public Slider
 {
 public:
@@ -172,7 +254,8 @@ public:
         const int x = mini ? 44 : wide ? 67 : 0;
         const auto alignment = x > 0 ? Justification::centredLeft : Justification::centred;
         label (g, caption, { x, x > 0 ? getHeight() / 2 - 18 : 0, getWidth() - x, 18 },
-               mini || getHeight() == 88 ? 13 : 14, amber, alignment, true);
+               getHeight() == 88 && getWidth() == 108 ? 12.f : mini || getHeight() == 88 ? 13.f : 14.f,
+               amber, alignment, true);
         label (g, displayValue (spec, float (getValue())),
                { x, x > 0 ? getHeight() / 2 : getHeight() - 18, getWidth() - x, 18 },
                wide ? 17.f : 14.f, white, alignment);
@@ -556,7 +639,7 @@ private:
 class Editor::Panel final : public juce::Component, public juce::Timer
 {
 public:
-    explicit Panel (Processor& p) : processor (p)
+    explicit Panel (Processor& p) : processor (p), preset (p)
     {
         setSize (panelWidth, panelHeight);
         setOpaque (true);
@@ -569,23 +652,40 @@ public:
         addAndMakeVisible (motors);
         addAndMakeVisible (modulation);
         addAndMakeVisible (scope);
-        scope.setBounds (18, 85, 734, 116);
-        const Spec mechanical[] { crosstalkSpec, chassisSpec, widthSpec };
-        const char* names[] { "CROSSTALK", "CHASSIS RES", "STEREO WIDTH" };
+        scope.setBounds (18, 85, 632, 116);
+        addAndMakeVisible (preset);
+        preset.setBounds (365, 5, 332, 34);
+        for (int direction : { -1, 1 })
+        {
+            auto* button = new Tab (direction < 0 ? "< PREV" : "NEXT >", amber);
+            controls.add (button);
+            button->setComponentID (direction < 0 ? "presetPrev" : "presetNext");
+            button->setBounds (direction < 0 ? 299 : 697, 5, 66, 34);
+            button->onClick = [this, direction]
+            {
+                const int n = processor.getNumPrograms();
+                processor.setCurrentProgram ((processor.getCurrentProgram() + direction + n) % n);
+                preset.refresh();
+            };
+            addAndMakeVisible (button);
+        }
+        const Spec mechanical[] { crosstalkSpec, chassisSpec, gritSpec, widthSpec };
+        const char* names[] { "CROSSTALK", "CHASSIS RES", "OPTICAL GRIT", "STEREO WIDTH" };
         const char* hints[] { "Adjacent coil bleed up to 25% and magnetic pitch pulling.",
                               "Body resonance at 85 and 165 Hz during spin-up.",
+                              "Disc reflectivity, optical slew, magnetic saturation and brush arcs.",
                               "Scale the motor image from mono to the full pan or Split positions." };
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 4; ++i)
         {
             const auto& spec = mechanical[i];
             auto* knob = new Dial (p, spec.id, spec, names[i], amber, false);
             controls.add (knob);
             knob->setTooltip (hints[i]);
-            knob->setBounds (767 + i * 110, 107, 110, 88);
+            knob->setBounds (665 + i * 108, 107, 108, 88);
             addAndMakeVisible (knob);
         }
-        motors.setBounds (299, 36, 80, 34);
-        modulation.setBounds (380, 36, 97, 33);
+        motors.setBounds (299, 41, 80, 32);
+        modulation.setBounds (380, 41, 97, 32);
         motors.onClick = [this] { showDigital (false); };
         modulation.onClick = [this] { showDigital (true); };
         modulation.setComponentID ("digitalPage");
@@ -593,7 +693,7 @@ public:
         showDigital (false);
 
         auto* allocation = controls.add (new Choice (p));
-        allocation->setBounds (493, 35, 144, 35);
+        allocation->setBounds (493, 41, 144, 32);
         allocation->setComponentID ("voiceMode");
         addAndMakeVisible (allocation);
         motorPage.setComponentID ("motorBank");
@@ -614,7 +714,7 @@ public:
         routing = new Menu (p, "routing", copper);
         controls.add (routing);
         addAndMakeVisible (routing);
-        routing->setBounds (653, 36, 110, 33);
+        routing->setBounds (653, 41, 110, 32);
         routing->onChange = [this]
         {
             const bool stereo = routing->getSelectedItemIndex() == 0;
@@ -734,11 +834,8 @@ public:
         g.setColour (rim);
         g.drawVerticalLine (774, 21, 70);
         g.drawVerticalLine (947, 21, 70);
-        label (g, "ENGINE", { 300, 13, 160, 20 }, 12, secondary, Justification::centredLeft, true);
-        label (g, "VOICE MODE", { 494, 13, 140, 20 }, 12, secondary, Justification::centredLeft, true);
-        label (g, "MOTOR OUT", { 654, 13, 110, 20 }, 12, secondary, Justification::centredLeft, true);
-        frame (g, { 764, 87, 336, 112 }, amber);
-        label (g, "MASTER   /   MECHANICAL", { 764, 88, 336, 18 }, 13, white, Justification::centred, true);
+        frame (g, { 662, 87, 438, 112 }, amber);
+        label (g, "MASTER   /   MECHANICAL", { 662, 88, 438, 18 }, 13, white, Justification::centred, true);
         if (g.clipRegionIntersects ({ 16, 856, 1088, 140 }))
         {
             frame (g, { 18, 858, 1084, 134 }, amber);
@@ -895,6 +992,7 @@ private:
     void timerCallback() override
     {
         scope.refresh (processor);
+        preset.refresh();
         if (tempo != processor.hostTempo())
         {
             tempo = processor.hostTempo();
@@ -916,6 +1014,7 @@ private:
     }
 
     Processor& processor;
+    PresetDisplay preset;
     Component motorPage, digitalPage;
     Tab motors { "MOTORS", brass }, modulation { "DCO + LFO", amber };
     Oscilloscope scope;

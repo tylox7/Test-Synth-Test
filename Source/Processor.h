@@ -1,6 +1,7 @@
 #pragma once
 #include <type_traits>
 #include "Engine.h"
+#include "FactoryPresets.h"
 #include "Sequencer.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -23,11 +24,12 @@ public:
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 8.1; }
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram (int) override {}
-    const juce::String getProgramName (int) override { return "Init"; }
-    void changeProgramName (int, const juce::String&) override {}
+    int getNumPrograms() override { return FactoryPresets::size; }
+    int getCurrentProgram() override { return program.load(); }
+    void setCurrentProgram (int index) override;
+    const juce::String getProgramName (int index) override { return factory.name (index); }
+    void changeProgramName (int index, const juce::String&) override;
+    bool isProgramEdited() const { return factory.modified (program.load()); }
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void prepareToPlay (double, int) override;
     void releaseResources() override {}
@@ -62,6 +64,10 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
     Patch readPatch() const;
     void handle (const juce::MidiMessage&);
+    FactoryPresets factory;
+    std::atomic<int> program { 0 };
+    std::atomic<unsigned> programRevision { 0 };
+    Pattern lastPattern;
     Engine engine;
     Sequencer sequencer;
     Pattern readPattern() const;
@@ -85,7 +91,7 @@ private:
     std::atomic<int> historyHead { 0 };
     float historyClock = 0;
     std::atomic<float> *crossValue, *masterValue;
-    std::atomic<float> *crosstalkValue, *chassisValue, *widthValue;
+    std::atomic<float> *crosstalkValue, *chassisValue, *widthValue, *gritValue;
     std::array<std::atomic<float>*, 8> panValues {};
     std::array<std::atomic<float>*, 2> distortionValues {};
     static_assert (std::atomic<RotorState>::is_always_lock_free);
