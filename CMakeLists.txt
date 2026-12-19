@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MotorSynthClone VERSION 1.8.1 LANGUAGES C CXX)
+project(MotorSynthClone VERSION 1.8.2 LANGUAGES C CXX)
 
 # A DAW may have no VC++ redistributable, or may have loaded an older one.
 if(MSVC)
@@ -17,7 +17,9 @@ endif()
 FetchContent_Declare(JUCE
     URL https://codeload.github.com/juce-framework/JUCE/tar.gz/refs/tags/8.0.4
     URL_HASH SHA256=0effe9823a6fd8a4f98e5c08be7d308350e417b2d15dcf34011e778fefbbf005
-    TLS_VERIFY ON)
+    TLS_VERIFY ON
+    PATCH_COMMAND "${CMAKE_COMMAND}" "-Djuce_dir=<SOURCE_DIR>"
+                  -P "${CMAKE_CURRENT_SOURCE_DIR}/Source/GuardJuceText.cmake")
 FetchContent_MakeAvailable(JUCE)
 
 # The generated manifest helper must run on the build host.

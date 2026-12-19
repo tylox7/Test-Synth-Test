@@ -15,12 +15,29 @@ using namespace Steinberg::Vst;
     std::fprintf (stderr, "Line %d failed: %s (last Win32 error %lu)\n", \
                   __LINE__, #expr, GetLastError()); return 1; } } while (false)
 
+// User32 may suppress exceptions escaping a window procedure on Win64.
+// Make an access violation inside our DLL fail this isolated test process.
+static HMODULE testedModule = nullptr;
+static LONG CALLBACK checkPaint (EXCEPTION_POINTERS* event)
+{
+    const auto* record = event->ExceptionRecord;
+    MEMORY_BASIC_INFORMATION mapping {};
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && VirtualQuery (record->ExceptionAddress, &mapping, sizeof (mapping)) != 0
+        && mapping.AllocationBase == testedModule)
+        ExitProcess (11);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int wmain (int argc, wchar_t* argv[])
 {
     REQUIRE (argc == 2);
     REQUIRE (SUCCEEDED (OleInitialize (nullptr)));
     auto module = LoadLibraryW (argv[1]);
     REQUIRE (module != nullptr);
+    testedModule = module;
+    auto* handler = AddVectoredExceptionHandler (1, checkPaint);
+    REQUIRE (handler != nullptr);
     auto init = reinterpret_cast<bool (*)()> (GetProcAddress (module, "InitDll"));
     auto finish = reinterpret_cast<bool (*)()> (GetProcAddress (module, "ExitDll"));
     auto getFactory = reinterpret_cast<IPluginFactory* (PLUGIN_API*)()> (GetProcAddress (module, "GetPluginFactory"));
@@ -93,6 +110,7 @@ int wmain (int argc, wchar_t* argv[])
     factory->release();
     finish();
     REQUIRE (FreeLibrary (module));
+    RemoveVectoredExceptionHandler (handler);
     OleUninitialize();
     return 0;
 }

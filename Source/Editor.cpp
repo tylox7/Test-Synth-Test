@@ -67,9 +67,24 @@ void frame (Graphics& g, Rectangle<float> r, Colour ink)
 void label (Graphics& g, String text, Rectangle<int> area, float size, Colour colour,
             Justification alignment = Justification::centred, bool bold = false)
 {
+    if (text.isEmpty() || area.isEmpty()) return;
+
     g.setColour (colour);
     auto font = Font (FontOptions (size, bold ? Font::bold : Font::plain));
     font.setTypefaceName (bold ? Font::getDefaultSerifFontName() : Font::getDefaultMonospacedFontName());
+    // A stripped-down Windows installation may lack the default family.
+    // Avoid passing an unresolved typeface to JUCE's fitted text layout.
+    if (font.getTypefacePtr() == nullptr)
+    {
+        static const auto families = Font::findAllTypefaceNames();
+        for (const auto* family : { "Segoe UI", "Arial", "DejaVu Sans", "Liberation Sans" })
+        {
+            if (! families.contains (family, true)) continue;
+            font.setTypefaceName (family);
+            if (font.getTypefacePtr() != nullptr) break;
+        }
+        if (font.getTypefacePtr() == nullptr) return;
+    }
     g.setFont (font.withExtraKerningFactor (bold ? .035f : .005f));
     if (bold)
     {

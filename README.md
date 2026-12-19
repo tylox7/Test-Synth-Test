@@ -1,6 +1,6 @@
 # MotorSynthClone
 
-Version 1.8.1 statically links the Visual C++ runtime in MSVC builds, uses software rendering for the embedded FL Studio editor and handles startup blocks without output buffers. It keeps the existing VST3 class and parameter IDs.
+Version 1.8.2 adds fallback fonts and guards against an empty glyph run during the first editor paint. It statically links the Visual C++ runtime in MSVC builds, uses software rendering for the embedded FL Studio editor and handles startup blocks without output buffers. It keeps the existing VST3 class and parameter IDs.
 
 Version 1.8 adds 24 embedded factory programs and a shared Optical Grit control. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
 
@@ -13,7 +13,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --target MotorSynthClone_VST3 --parallel
 ```
 
-CMake downloads the JUCE 8.0.4 archive directly from GitHub and checks its SHA-256 hash. JUCE supplies the VST3 SDK. The first configure needs internet access. No separate JUCE checkout, Git installation, Projucer, or VST3 SDK setup is needed.
+CMake downloads the JUCE 8.0.4 archive directly from GitHub and checks its SHA-256 hash. After verification, CMake applies the small empty-glyph guard in `Source/GuardJuceText.cmake` to the downloaded JUCE source. JUCE supplies the VST3 SDK. The first configure needs internet access. No separate JUCE checkout, Git installation, Projucer, or VST3 SDK setup is needed.
 
 The single-file Windows plug-in is at `build\FLStudio\Release\MotorSynthClone.vst3`. The equivalent standard bundle is at `build\MotorSynthClone_artefacts\Release\VST3\MotorSynthClone.vst3`. The build leaves existing plug-ins untouched.
 
