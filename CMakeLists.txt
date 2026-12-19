@@ -19,7 +19,9 @@ FetchContent_Declare(JUCE
     URL_HASH SHA256=0effe9823a6fd8a4f98e5c08be7d308350e417b2d15dcf34011e778fefbbf005
     TLS_VERIFY ON
     PATCH_COMMAND "${CMAKE_COMMAND}" "-Djuce_dir=<SOURCE_DIR>"
-                  -P "${CMAKE_CURRENT_SOURCE_DIR}/Source/GuardJuceText.cmake")
+                  -P "${CMAKE_CURRENT_SOURCE_DIR}/Source/GuardJuceText.cmake"
+    COMMAND "${CMAKE_COMMAND}" "-Djuce_dir=<SOURCE_DIR>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/Source/GuardJuceVBlank.cmake")
 FetchContent_MakeAvailable(JUCE)
 
 # The generated manifest helper must run on the build host.
