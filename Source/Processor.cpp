@@ -135,7 +135,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout Processor::layout()
         choice (stepID (i, "Ratchet"), prefix + "Ratchet", { "1x", "2x", "3x", "4x" });
         choice (stepID (i, "Pitch"), prefix + "Semitones", pitches, 12 + sequence[i]);
     }
-    add (gritSpec.id, gritSpec.name, gritSpec, gritSpec.initial);
+    for (auto spec : { gritSpec, micSpec, ironSpec })
+        add (spec.id, spec.name, spec, spec.initial);
     return result;
 }
 
@@ -164,6 +165,8 @@ Processor::Processor()
     arpTempo = raw (tempoSpec.id);
     modeValue = state.getRawParameterValue ("voiceMode");
     gritValue = raw (gritSpec.id);
+    micValue = raw (micSpec.id);
+    ironValue = raw (ironSpec.id);
     widthValue = state.getRawParameterValue (widthSpec.id);
     for (int i = 0; i < 8; ++i) panValues[i] = state.getRawParameterValue (panSpecs[i].id);
     splitValue = state.getRawParameterValue ("routing");
@@ -207,6 +210,8 @@ Patch Processor::readPatch() const
     for (int i = 0; i < 2; ++i) p.fuzz[i] = circuitValues[i]->load() > .5f;
     p.unison = modeValue->load() >= .5f;
     p.opticalGrit = gritValue->load();
+    p.microphonics = micValue->load();
+    p.ironHysteresis = ironValue->load();
     p.motorStereoWidth = widthValue->load();
     for (int i = 0; i < 8; ++i) p.motorPan[i] = panValues[i]->load();
     p.split = splitValue->load();
@@ -416,7 +421,8 @@ void Processor::setStateInformation (const void* data, int bytes)
                 const auto id = original.getProperty ("id");
                 if (tree.getChildWithProperty ("id", id).isValid()) continue;
                 auto entry = original.createCopy();
-                if (id.toString() == "routing" || id.toString() == "dco_level" || id.toString() == gritSpec.id)
+                if (id.toString() == "routing" || id.toString() == "dco_level" || id.toString() == gritSpec.id
+                    || id.toString() == micSpec.id || id.toString() == ironSpec.id)
                     entry.setProperty ("value", 0.f, nullptr);
                 // Preserve the old Mixed (mono) and hard Split placements.
                 if (id.toString() == widthSpec.id)

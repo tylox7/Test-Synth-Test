@@ -1,8 +1,10 @@
 # MotorSynthClone
 
+Version 1.9.0 adds RPM-tracked bearing sound, shaft harmonics, inductive driver ripple and a shared magnetic core for each bank. Each of the 24 factory programs has its own Microphonics and Iron Hysteresis settings. The engine models these effects without samples or measurements from the original instrument.
+
 Version 1.8.2 adds fallback fonts and guards against an empty glyph run during the first editor paint. It also prevents editor shutdown from waiting indefinitely when the Windows display driver repeatedly fails to report vertical blanking. It statically links the Visual C++ runtime in MSVC builds, uses software rendering for the embedded FL Studio editor and handles startup blocks without output buffers. It keeps the existing VST3 class and parameter IDs.
 
-Version 1.8 adds 24 embedded factory programs and a shared Optical Grit control. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model. It does not use hardware samples or claim to reproduce a measured motor response.
+Version 1.8 adds 24 embedded factory programs and a shared Optical Grit control. Round-robin Poly and eight-motor Unison use the same eight motor profiles. The digital layer, stereo routing and three assignable LFOs work in both modes. This independent design is inspired by the Motor Synth MKII. It uses mathematical oscillators and an approximate inertia model.
 
 ## Build on 64-bit Windows
 
@@ -24,13 +26,13 @@ The single-file Windows plug-in is at `build\FLStudio\Release\MotorSynthClone.vs
 3. Route MIDI to the track. Play a bass line on the opening Unison preset, or select program 10 and hold a four-note chord. Motors 01–04 show Voice 1 and motors 05–08 show Voice 2. Each pair follows the same note.
 4. Drag knobs vertically or horizontally. Double-click a knob to restore its default. Select a waveform or filter by clicking its button. Drag the bottom-right corner to resize.
 
-The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 128 parameters. Version 1.8 appends Optical Grit at index 127. Projects saved before 1.8 load with Grit at zero to preserve their pickup sound. Saved patch values keep their existing LFO target indices. If the host recorded normalized LFO destination automation, check those lanes because the list now has 21 choices instead of 19. Existing sessions retain their motor placement. The new drive, stronger coupling, equal-power pan law and body resonator can change the tone and level of older patches. Sessions from before 1.2 start in Poly with Drift at 100%. Loading a version 1.0 patch selects Stereo at zero width, mutes the DCO and clears all LFO assignments.
+The instrument accepts all 16 MIDI channels, velocity, pitch bend (±2 semitones), sustain pedal, all notes off, and all sound off. The DAW can automate and save all 130 parameters. Version 1.9 adds Microphonics and Iron Hysteresis at indices 128 and 129. Sessions saved without these controls restore them at zero, preserving the older sound. Version 1.8 appends Optical Grit at index 127. Projects saved before 1.8 load with Grit at zero to preserve their pickup sound. Saved patch values keep their existing LFO target indices. If the host recorded normalized LFO destination automation, check those lanes because the list now has 21 choices instead of 19. Existing sessions retain their motor placement. The new drive, stronger coupling, equal-power pan law and body resonator can change the tone and level of older patches. Sessions from before 1.2 start in Poly with Drift at 100%. Loading a version 1.0 patch selects Stereo at zero width, mutes the DCO and clears all LFO assignments.
 
 ## Factory programs
 
-New instances open on **01 · Cyber Sub-Rotor** in Unison with Optical Grit at 35%. Use **PREV** and **NEXT** to wrap through the bank, or click the green display to choose a category and sound. The same 24 names are available through the VST3 program list in hosts that expose it. In FL Studio you can always use the built-in selector.
+New instances open on **01 · Cyber Sub-Rotor** in Unison with Optical Grit at 35%, Microphonics at 40% and Iron Hysteresis at 45%. Use **PREV** and **NEXT** to wrap through the bank, or click the green display to choose a category and sound. The same 24 names are available through the VST3 program list in hosts that expose it. In FL Studio you can always use the built-in selector.
 
-An asterisk indicates changes since recall. Each selection loads all 128 values, including pan trims, LFO targets and sequencer steps. To preserve edits, save the project or a host preset before switching. Reopening a project restores the selected index, the edited settings and any host-supplied program names. A blank rename restores the original name. The factory sounds remain unchanged. No preset files are required.
+An asterisk indicates changes since recall. Each selection loads all 130 values, including pan trims, LFO targets and sequencer steps. To preserve edits, save the project or a host preset before switching. Reopening a project restores the selected index, the edited settings and any host-supplied program names. A blank rename restores the original name. The factory sounds remain unchanged. No preset files are required.
 
 | Bass · 01–06 | Drones and pads · 07–12 | Leads · 13–18 | Rhythms · 19–24 |
 | --- | --- | --- | --- |
@@ -66,20 +68,30 @@ The strobe masks have four rings with 8, 12, 16 and 24 teeth from hub to rim. Th
 
 ## Mechanical controls and analog distortion
 
-The four **Master / Mechanical** knobs stay visible on both pages. Each motor bank has a **Distortion** knob at the right of its filter row. Double-click any knob to restore its default.
+The six **Master / Mechanical** knobs stay visible on both pages. Each motor bank has a **Distortion** knob at the right of its filter row. Double-click any knob to restore its default.
 
 | Host parameter | ID | Default | At maximum |
 | --- | --- | --- | --- |
 | Crosstalk | `crosstalkAmount` | 25% | 25% of each neighboring coil plus pitch pull |
 | Chassis Resonance | `chassisResonance` | 35% | Strongest soft-limited body resonance |
 | Optical Grit | `opticalGrit` | 35% | Full pickup imperfections and brush arcing |
+| Microphonics | `microphonics` | 40% | Strongest shaft whir and friction noise during play and braking |
+| Iron Hysteresis | `ironHysteresis` | 45% | Strong saturation, magnetic memory and inductive driver ripple |
 | Stereo Width | `motorStereoWidth` | 75% | Full pan spread |
 | Voice 1 Distortion | `voice1Distortion` | 0% | Voice 1 saturation |
 | Voice 2 Distortion | `voice2Distortion` | 0% | Voice 2 saturation |
 
 The processor stores each continuous amount from 0 to 1, displays it as a percentage and smooths changes on the audio thread. In FL Studio, move the desired knob, then use **Tools → Last tweaked → Create automation clip**. The two distortion amounts are independent of the existing Drive parameters.
 
-**Optical Grit** continuously blends in the imperfections of all eight pickups. Try 20% for a slight edge, 35% for the starting setting or 80–100% for a rougher sound. At zero you hear the original oscillator model, including each motor’s existing calibration. The digital layer stays independent. For a direct comparison, turn both banks’ Distortion down, turn off Crosstalk and mute the DCO.
+**Microphonics** follows each motor's actual speed. Listen to **11 Slow Brake Requiem** with short amp releases to hear it in isolation. Each rotor contributes the first and second shaft harmonics and a band of independently seeded friction noise. The noise centre rises with speed. The acoustic signal follows the pan of its own motor and feeds the bank filter independently of the note gate. When the rotor slows, the sound fades to silence. The host receives a 12-second tail indication for long brakes.
+
+**Iron Hysteresis** gives the four motors in each bank a shared magnetic load. Hold a chord on **09 Magnetic Crosstalk**, or raise Detune on **04 Dystopian Unison Reese**, then turn Iron up slowly. You can hear the beating notes change the saturation together. **02 Hardstyle Torque Punch** and **14 Commutator Screamer** start with a stronger setting.
+
+- The left and right sums each have their own core. Each core combines a reversible saturation curve with a magnetic domain that retains its previous state until the field crosses a threshold. The flux follows with a short lag. Two updates per audio sample and time constants in seconds keep the response consistent across sample rates.
+- The core uses the panned, velocity-weighted pickup signals before the note filters, plus the acoustic signal. The bank filter processes the change in signal caused by the core together with the acoustic signal. It uses the bank mode, resonance and cutoff with the highest active filter envelope. This parallel arrangement keeps the individual note filters and amp releases intact. Both paths feed the selected Tube or Fuzz circuit. The DCO stays independent.
+- Iron also blends in the first switching harmonic of a variable-duty PWM driver. The M pickup and the coil feeding Crosstalk carry its sidebands. Velocity and speed set the switching character, rapid speed changes increase the ripple, and sidebands fade before Nyquist.
+
+**Optical Grit** continuously blends in the imperfections of all eight pickups. Try 20% for a slight edge, 35% for the starting setting or 80–100% for a rougher sound. Set Grit, Microphonics and Iron Hysteresis to zero together to hear the original calibrated pickups. The digital layer stays independent. For a direct comparison, turn both banks’ Distortion down, turn off Crosstalk and mute the DCO.
 
 - Each motor has a different, fixed 12-segment reflectivity map. A smoothly interpolated spot reads the disc. Small variations from turn to turn affect level and square-wave duty. The detector rises in 14 microseconds and falls in 48 microseconds. A biased cubic response adds second and third harmonics to the optical sine.
 - The inductive M pickup uses an asymmetric magnetic saturation curve projected onto 32 harmonics. Partials fade before Nyquist. Each brush contact can excite a short band-limited pulse with a fractional sample offset. Arc energy grows with shaft speed and rolls off when the contact frequency approaches Nyquist. These impulses also enter the crosstalk path even when an optical waveform is selected.
@@ -109,7 +121,7 @@ For an independent reference run `ngspice -b Tests/FuzzFace.cir`. ngspice is opt
 
 Each motor bank has two compact encoders above its rotors. **Detune** sets the outer Unison offsets in cents. At the default 12 cents, the four offsets are −12, −4, +4 and +12 cents before individual calibration. **Drift** controls slow speed wander, disc wobble and bearing flutter for that bank in both modes. The digital oscillators keep their own tuning.
 
-To audition silent rotation, set both motor Brake controls to 2 seconds and all three amp releases to 10 ms. Play one note in Unison, then release it. The sound fades quickly while the eight wheels keep slowing. MIDI All Sound Off and processor reset stop rotation immediately.
+To audition silent rotation, turn Microphonics and Iron Hysteresis down to zero, set both motor Brake controls to 2 seconds and all three amp releases to 10 ms. Play one note in Unison, then release it. The sound fades quickly while the eight wheels keep slowing. MIDI All Sound Off and processor reset stop rotation immediately.
 
 ## Individual motors
 
@@ -178,7 +190,7 @@ cmake --build build --config Release --target MotorTests --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The tests check complete recall and audible output of every factory program, pickup harmonics, reproducibility, clean bypass, preset navigation, program aliases, edited-state recovery, motor timing at 44.1, 48 and 96 kHz, voice stealing, sustain, filter responses, all 16 oscillator/filter combinations, cross-modulation, sample-accurate MIDI, parameter recall, output channels, and rotor data. The suite also checks per-channel isolation, mono fold-down, DCO polyphony and filtering, noise and folding, LFO shapes and assignments, and migration of version 1.0 sessions. The motor tests verify profile bounds and uniqueness, deterministic motion, calibration after panic, RPM-dependent flutter, phase-locked wobble, pickup bias, duty cycle, gain trims, repeated strikes, slot stealing, pedal and mode changes, detune spread, silent braking and the painted motion of all eight wheels. Stereo tests check all eight motor paths at both pan limits and zero width, including the chassis return, plus automation, state recall and Split migration. Effect checks cover host and knob updates, state recall, old patch defaults, distortion harmonics, gain compensation, channel isolation and chassis limiting. Additional checks cover the coupling matrix, raw coil generation, resonator tuning and stereo isolation, strobe lock and glide, scope isolation, buffer wraparound, overflow and rendering all three traces. Pass two PNG paths to MotorTests to capture both editor pages with a test chord.
+The tests check shaft harmonics, independent bearing noise, braking tails, magnetic memory, intermodulation between motors, velocity-dependent driver ripple, complete recall and audible output of every factory program, pickup harmonics, reproducibility, clean bypass, preset navigation, program aliases, edited-state recovery, motor timing at 44.1, 48 and 96 kHz, voice stealing, sustain, filter responses, all 16 oscillator/filter combinations, cross-modulation, sample-accurate MIDI, parameter recall, output channels, and rotor data. The suite also checks per-channel isolation, mono fold-down, DCO polyphony and filtering, noise and folding, LFO shapes and assignments, and migration of version 1.0 sessions. The motor tests verify profile bounds and uniqueness, deterministic motion, calibration after panic, RPM-dependent flutter, phase-locked wobble, pickup bias, duty cycle, gain trims, repeated strikes, slot stealing, pedal and mode changes, detune spread, silent braking and the painted motion of all eight wheels. Stereo tests check all eight motor paths at both pan limits and zero width, including the chassis return, plus automation, state recall and Split migration. Effect checks cover host and knob updates, state recall, old patch defaults, distortion harmonics, gain compensation, channel isolation and chassis limiting. Additional checks cover the coupling matrix, raw coil generation, resonator tuning and stereo isolation, strobe lock and glide, scope isolation, buffer wraparound, overflow and rendering all three traces. Pass two PNG paths to MotorTests to capture both editor pages with a test chord.
 
 The GitHub Actions workflow builds a native x64 VST3 with Visual Studio 2022. The optional LLVM-MinGW compatibility code is excluded on MSVC. JUCE 8.0.4 does not officially support MinGW. Test in your target DAW before relying on the plug-in in a session.
 

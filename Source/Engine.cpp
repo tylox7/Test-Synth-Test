@@ -280,6 +280,8 @@ void Motor::prepare (int motorIndex, float rate)
     gainTrim = std::exp2 (tolerances.gainTrimDb / 6.0206f);
     seed = 0x6458a9c3u + 0x9e3779b9u * (uint32_t (motorIndex) + 1u);
     flutterSeed = seed ^ 0xb537e421u;
+    bearingSeed = seed ^ 0x3bab761du;
+    driverPhase = tolerances.discEccentricityPhase / (2 * pi);
     fastCoeff = -std::expm1 (-2 * pi * 95 / rate);
     slowCoeff = -std::expm1 (-2 * pi * 12 / rate);
     // Filtered white noise power falls as the sample rate rises.
@@ -337,15 +339,83 @@ void Motor::advanceRotation (float targetHz, const Bank& p, float rate)
     rotor.turns = float (displayTurns);
 }
 
-Pickup Motor::generate (float target, const Bank& p, float rate, float grit)
+// Speed is the live shaft rate, even with the VCA completely closed.
+float Motor::whir (float rate)
 {
+    const float hz = rotor.hz();
+    if (hz == 0) { friction = {}; return 0; }
+    const float speed = hz / (hz + 115);
+    const float angle = 2 * pi * float (rotorPhase) + tolerances.discEccentricityPhase;
+    const float second = std::clamp ((.48f - 2 * hz / rate) * 12, 0.f, 1.f);
+    const float shaft = .051f * std::sin (angle) + .029f * second * std::sin (2 * angle + .51f);
+    // Broad bearing band, normalised for the changing bandwidth in samples.
+    const float centre = std::min (.36f, (210 + 3.6f * hz) / rate);
+    const float noise = friction.process (randomBipolar (bearingSeed), std::tan (pi * centre), .82f, 1);
+    const float hash = .043f * noise / std::sqrt (centre);
+    return speed * std::min (1.f, hz / 20) * (shaft + hash);
+}
+
+float Motor::ripple (float rate, float velocity)
+{
+    const float hz = rotor.hz();
+    const float speed = hz / (hz + 350);
+    const float carrier = 4800 + 1750 * speed + 910 * velocity;
+    driverPhase += carrier / rate;
+    driverPhase -= std::floor (driverPhase);
+
+    // First Fourier component of a variable-duty PWM current interacting
+    // with shaft and commutator harmonics. Fade sidebands before Nyquist.
+    const float duty = .12f + .47f * velocity + .2f * speed;
+    const float switching = std::sin (pi * duty) * std::sin (2 * pi * driverPhase - pi * duty);
+    const float a = float (rotorPhase) * 2 * pi;
+    const auto fade = [=] (float n) { return std::clamp ((.47f - (carrier + n * hz) / rate) * 14, 0.f, 1.f); };
+    const float poles = fade (1) * std::sin (a) + .54f * fade (5) * std::sin (5 * a);
+    return (.018f + .054f * load) * (.2f + .8f * velocity) * speed * switching * poles;
+}
+
+void MagneticCore::prepare (float rate)
+{
+    *this = {};
+    // Two field updates per sample. Magnetic after-effect relaxes at rest.
+    eddy = -std::expm1 (-pi * 6900 / rate);
+    retention = std::exp (-1.f / (.012f * 2 * rate));
+}
+
+float MagneticCore::magnetise (float input, float amount)
+{
+    if (amount == 0) { domain = flux = 0; previous = input; return input; }
+    const float drive = 1 + amount * (1.1f + 4.8f * amount);
+    const float coercivity = .04f + .19f * amount;
+    auto step = [&] (float h)
+    {
+        // A reversible B-H curve plus a pinned domain (play operator).
+        // Opposing field excursions must cross the coercive band to reverse it.
+        const float b = std::tanh (drive * h);
+        domain = retention * std::clamp (domain, b - coercivity, b + coercivity);
+        flux += eddy * (.52f * b + .48f * domain - flux);
+        return flux;
+    };
+    const float mid = step (.5f * (previous + input));
+    previous = input;
+    const float end = step (input);
+    const float saturated = (.25f * mid + .75f * end) / (1 + .37f * amount);
+    return input + amount * (saturated - input);
+}
+
+Pickup Motor::generate (float target, const Bank& p, float rate, float grit, float velocity, float iron)
+{
+    const double before = currentRPM;
     advanceRotation (target, p, rate);
+    const float change = float (std::abs (currentRPM - before) * rate / 600000.0);
+    load += slowCoeff * (change / (1 + change) - load);
     const float hz = rotor.hz();
     const float phase = float (rotorPhase), dt = hz / rate;
     const float scale = (1 + wobble) * std::min (1.f, hz / 12);
     // The coil remains live behind an optical disc, even while coasting.
     const auto signal = pickup.read (phase, dt, hz, int (p[wave]), tolerances, grit);
-    return { scale * signal.selected, scale * signal.coil };
+    const float pwm = iron * ripple (rate, velocity);
+    return { scale * (signal.selected + (int (p[wave]) == 3 ? pwm : 0.f)),
+             scale * (signal.coil + pwm), whir (rate) };
 }
 
 float coupledInput (const Pickups& bank, int slot, float crosstalkAmount)
@@ -358,7 +428,8 @@ float coupledInput (const Pickups& bank, int slot, float crosstalkAmount)
 float Motor::filterPickup (float raw, const Bank& p, float gain, float rate)
 {
     if (ampEnv.stage == Envelope::idle) return 0;
-    return gainTrim * process (raw, p, gain, rate);
+    preFilter = std::tanh (gain * raw);
+    return gainTrim * process (preFilter, p, rate);
 }
 
 Stereo panGains (float position, float width)
@@ -459,13 +530,13 @@ void VoicePath::stop (const Bank& p, float rate)
     filterEnv.stop (p[filterR] * rate * .001f);
 }
 
-float VoicePath::process (float raw, const Bank& p, float gain, float rate)
+float VoicePath::process (float driven, const Bank& p, float rate)
 {
     const float amp = ampEnv.tick (&p[ampA], .001f * rate);
     const float env = filterEnv.tick (&p[filterA], .001f * rate);
     if (ampEnv.stage == Envelope::idle) { filter = {}; filterEnv = {}; return 0; }
     const float fc = p[cutoff] * std::exp2 (env * p[depth]);
-    return amp * filter.process (std::tanh (gain * raw), std::max (12.f, fc) / rate,
+    return amp * filter.process (driven, std::max (12.f, fc) / rate,
                                  p[resonance] * .01f, int (p[mode]));
 }
 
@@ -489,7 +560,7 @@ float Dco::tick (float frequency, const Bank& p, float gain, float rate)
     const float second = subSample();
     const float sample = .25f * (previous + 2 * first + second);
     previous = second;
-    const float result = process (sample, p, gain, rate);
+    const float result = process (std::tanh (gain * sample), p, rate);
     if (ampEnv.stage == Envelope::idle) { hz = 0; previous = 0; }
     return result;
 }
@@ -564,6 +635,7 @@ void Engine::prepare (float sampleRate, const Patch& p)
     current = goal = p;
     smoothing = coefficient (15, rate);
     for (auto& body : chassis) body.prepare (rate);
+    for (auto& pair : cores) for (auto& core : pair) core.prepare (rate);
     for (auto& stage : saturation) stage.prepare (rate);
     motorMix = {};
     orbit = positions = {};
@@ -749,6 +821,9 @@ void Engine::allOff (int channel, bool immediate)
                 m.currentRPM = m.rotorPhase = m.displayTurns = 0;
                 m.rotor = {};
                 m.pickup.reset();
+                m.friction = {};
+                m.load = m.preFilter = 0;
+                m.driverPhase = m.tolerances.discEccentricityPhase / (2 * pi);
             }
             const auto noiseSeed = s.dco.seed;
             s.dco = {};
@@ -759,6 +834,7 @@ void Engine::allOff (int channel, bool immediate)
     {
         dc = {};
         for (auto& body : chassis) body.prepare (rate);
+        for (auto& pair : cores) for (auto& core : pair) core.prepare (rate);
         for (auto& stage : saturation) stage.reset();
         for (int i = 0; i < 2; ++i) fuzzBuses[i].prepare (rate, goal.fuzz[i]);
     }
@@ -818,6 +894,8 @@ Stereo Engine::next()
     smoothAmount (current.motorStereoWidth, goal.motorStereoWidth);
     for (int i = 0; i < 8; ++i) smoothAmount (current.motorPan[i], goal.motorPan[i]);
     smoothAmount (current.opticalGrit, goal.opticalGrit);
+    smoothAmount (current.microphonics, goal.microphonics);
+    smoothAmount (current.ironHysteresis, goal.ironHysteresis);
     smoothAmount (current.crosstalkAmount, goal.crosstalkAmount);
     smoothAmount (current.chassisResonance, goal.chassisResonance);
     for (int i = 0; i < 2; ++i) smoothAmount (current.distortion[i], goal.distortion[i]);
@@ -882,24 +960,50 @@ Stereo Engine::next()
             const float attraction = (n > 0 ? pull (shafts[n - 1]) : 0)
                                    + (n < 3 ? pull (shafts[n + 1]) : 0);
             const float target = pitch * (1 + .003f * current.crosstalkAmount * attraction);
-            pickups[n] = m.generate (s.gated ? target : 0, p, rate, current.opticalGrit);
+            pickups[n] = m.generate (s.gated ? target : 0, p, rate, current.opticalGrit,
+                                     std::min (1.f, s.gain * (current.unison ? 2.f : 1.f)), current.ironHysteresis);
             const float accelerationSpike = std::max (0.f, float (m.currentRPM - previousRPM));
             torque.left += accelerationSpike * s.gain * gains[n].left;
             torque.right += accelerationSpike * s.gain * gains[n].right;
         }
         if (i == digital) continue;
 
+        Stereo field, acoustic;
+        float envelope = 0;
         // Read only this frame's raw pickups. No feedback, wrap or cross-bank leakage.
         for (int n = 0; n < 4; ++n)
         {
             auto& s = slots[n];
             const float input = coupledInput (pickups, n, current.crosstalkAmount);
-            float value = s.motors[i].filterPickup (input, p, push, rate);
+            auto& m = s.motors[i];
+            const float value = m.filterPickup (input, p, push, rate);
             if (i == 0) modulator[n] = std::tanh (value);
-            else value *= 1 + cross * .01f * modulator[n];
-            bus.left += value * s.gain * gains[n].left;
-            bus.right += value * s.gain * gains[n].right;
+            const float am = i == 0 ? 1.f : 1 + cross * .01f * modulator[n];
+            bus.left += value * am * s.gain * gains[n].left;
+            bus.right += value * am * s.gain * gains[n].right;
+
+            // A second tap BEFORE each note's filter drives the common iron.
+            // Gate pitched audio, but let the bearings follow the brake alone.
+            const float tone = m.preFilter * m.ampEnv.value * am * s.gain * m.gainTrim;
+            const float mic = current.microphonics * pickups[n].whir * m.gainTrim;
+            field.left += (tone + mic) * gains[n].left;
+            field.right += (tone + mic) * gains[n].right;
+            acoustic.left += mic * gains[n].left;
+            acoustic.right += mic * gains[n].right;
+            envelope = std::max (envelope, m.filterEnv.value);
         }
+
+        // Filter the common magnetic contribution with the same bank controls.
+        // Subtract the linear tone tap so the original per-note filter/ADSR
+        // path remains intact, including a sample-exact bypass at zero.
+        const float fc = std::max (12.f, p[cutoff] * std::exp2 (envelope * p[depth])) / rate;
+        auto returnBus = [&] (MagneticCore& core, float sum, float mic)
+        {
+            const float coupled = core.magnetise (sum, current.ironHysteresis);
+            return core.filter.process ((coupled - sum) + mic, fc, p[resonance] * .01f, int (p[mode]));
+        };
+        bus.left += returnBus (cores[i][0], field.left, acoustic.left);
+        bus.right += returnBus (cores[i][1], field.right, acoustic.right);
         const auto tube = saturation[i].process (bus, current.distortion[i]);
         const auto wet = fuzzBuses[i].process (bus, tube, current.distortion[i], goal.fuzz[i], smoothing);
         const float volume = p[level] * .01f;

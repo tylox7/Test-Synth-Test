@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MotorSynthClone VERSION 1.8.2 LANGUAGES C CXX)
+project(MotorSynthClone VERSION 1.9.0 LANGUAGES C CXX)
 
 # A DAW may have no VC++ redistributable, or may have loaded an older one.
 if(MSVC)

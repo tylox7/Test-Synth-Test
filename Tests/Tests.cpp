@@ -37,6 +37,116 @@ float remaining (float fraction, float multiplier)
     return std::pow (.01f, fraction * multiplier);
 }
 
+void acousticAndIron()
+{
+    Patch p;
+    auto& bank = p.banks[0];
+    bank[accel] = 15;
+    bank[brake] = 1600;
+    bank[driftAmount] = 0;
+    bank[ampR] = 3;
+    p.banks[1][level] = p.banks[digital][level] = p.chassisResonance = 0;
+    p.crosstalkAmount = p.ironHysteresis = 0;
+    for (int index = 0; index < 8; ++index)
+    {
+        Motor m;
+        m.prepare (index, 48000);
+        auto copy = m;
+        double fundamental = 0, second = 0, noise = 0;
+        for (int n = 0; n < 12000; ++n)
+        {
+            const float x = m.generate (400, bank, 48000).whir;
+            check (x == copy.generate (400, bank, 48000).whir, "Bearing repeatability");
+            if (n < 2400) continue;
+            const double a = 6.283185307 * m.rotorPhase + m.tolerances.discEccentricityPhase;
+            fundamental += x * std::sin (a);
+            second += x * std::sin (2 * a + .51);
+            const double residual = x - .775 * (.051 * std::sin (a) + .029 * std::sin (2 * a + .51));
+            noise += residual * residual;
+        }
+        check (fundamental > 130 && second > 60 && noise > .5, "Whir partials or bearing band missing");
+    }
+    for (float rate : { 44100.f, 48000.f, 96000.f })
+    {
+        Engine e;
+        p.microphonics = 1;
+        e.prepare (rate, p);
+        check (advance (e, 128) == 0, "Stationary rotor noise");
+        e.noteOn (1, 69, .85f);
+        advance (e, int (.12f * rate));
+        e.noteOff (1, 69);
+        advance (e, int (.23f * rate));
+        const double early = advance (e, int (.12f * rate));
+        advance (e, int (.62f * rate));
+        const double late = advance (e, int (.12f * rate));
+        check (early > .001 && late > 0 && late < .3 * early, "Whir must fade with RPM after amp release");
+        p.microphonics = 0;
+        e.setPatch (p);
+        advance (e, int (.35f * rate));
+        check (e.frequency (0, 0) > 0 && advance (e, 512) < 1.e-8, "Acoustic bypass while coasting");
+
+        MagneticCore up, down;
+        up.prepare (rate);
+        down.prepare (rate);
+        for (int n = 0; n < 100; ++n)
+        {
+            up.magnetise (1, 1);
+            down.magnetise (-1, 1);
+        }
+        float a = 0, b = 0;
+        for (int n = 0; n < 48; ++n)
+        {
+            a = up.magnetise (0, 1);
+            b = down.magnetise (0, 1);
+        }
+        check (a > .025f && b < -.025f, "No remanence at equal input and opposite field histories");
+        check (up.magnetise (.375f, 0) == .375f, "Iron must bypass exactly");
+        up.prepare (rate);
+        check (up.magnetise (0, 1) == 0, "Residual flux after reset");
+    }
+    Motor dry, hot, soft;
+    dry.prepare (3, 48000);
+    hot = soft = dry;
+    double weak = 0, strong = 0;
+    for (int n = 0; n < 6000; ++n)
+    {
+        bank[wave] = n < 3000 ? 1.f : 3.f;
+        const auto base = dry.generate (440, bank, 48000, .5f, 1, 0);
+        const auto high = hot.generate (440, bank, 48000, .5f, 1, 1);
+        const auto low = soft.generate (440, bank, 48000, .5f, .1f, 1);
+        strong += std::abs (high.coil - base.coil);
+        weak += std::abs (low.coil - base.coil);
+        check (n < 3000 ? high.selected == base.selected : high.selected == high.coil,
+               "Driver ripple must affect the coil only");
+    }
+    check (strong > 5 && strong > 1.6 * weak, "Velocity dependent switching sidebands");
+
+    // With independent motors, adding two notes gives the sum of both renders.
+    // Shared iron must break that equality even with crosstalk disabled.
+    auto interaction = [&] (float amount)
+    {
+        Engine chord, first, second;
+        p.ironHysteresis = amount;
+        bank[wave] = 0;
+        for (auto* e : { &chord, &first, &second }) e->prepare (48000, p);
+        second.noteOn (1, 60, 1);
+        second.allOff (1, true); // advance the allocator to motor 2
+        first.noteOn (1, 60, .8f);
+        second.noteOn (1, 64, .8f);
+        chord.noteOn (1, 60, .8f);
+        chord.noteOn (1, 64, .8f);
+        double energy = 0;
+        for (int n = 0; n < 6000; ++n)
+        {
+            first.next(); second.next(); chord.next();
+            const float diff = chord.bankSignal (0) - first.bankSignal (0) - second.bankSignal (0);
+            energy += diff * diff;
+        }
+        return energy;
+    };
+    check (interaction (0) < 1.e-8 && interaction (1) > 1, "Core must interact across motors before distortion");
+}
+
 void mechanics()
 {
     for (int rate : { 44100, 48000, 96000 })
@@ -715,6 +825,7 @@ void factoryPrograms()
     check (grit && grit->isAutomatable() && grit->getParameterIndex() == 127
            && grit->getDefaultValue() == .35f && value ("opticalGrit") == .35f, "Grit registration");
     check (p.getNumPrograms() == 24 && p.getCurrentProgram() == 0 && ! p.isProgramEdited(), "Factory startup");
+    std::array<std::array<float, 2>, 24> textures {};
     juce::StringArray names;
     juce::AudioBuffer<float> audio (2, 256);
     juce::MidiBuffer midi;
@@ -724,6 +835,9 @@ void factoryPrograms()
         const auto name = p.getProgramName (i);
         check (p.getCurrentProgram() == i && name.isNotEmpty() && ! names.contains (name), "Factory identity");
         names.add (name);
+        textures[i] = { value (micSpec.id), value (ironSpec.id) };
+        check (textures[i][0] > 0 && textures[i][1] > 0, "Missing acoustic preset settings");
+        for (int j = 0; j < i; ++j) check (textures[i] != textures[j], "Duplicate mechanical preset pair");
         check (value ("arpOn") == (i >= 18 ? 1.f : 0.f), "Arp enable");
         check (value ("voiceMode") == (i < 6 || (i >= 12 && i < 18) ? 1.f : 0.f), "Category allocation");
         if (i >= 6 && i < 12) check (value ("lfo1_target") == panTarget, "Ambient pan orbit");
@@ -758,12 +872,15 @@ void factoryPrograms()
     }
     p.changeProgramName (23, "Custom Strobe");
     set (p, "opticalGrit", .4125f);
+    set (p, "microphonics", .125f);
+    set (p, "ironHysteresis", .875f);
     juce::MemoryBlock saved;
     p.getStateInformation (saved);
     p.setCurrentProgram (2);
     p.changeProgramName (23, {});
     p.setStateInformation (saved.getData(), int (saved.getSize()));
     check (p.getCurrentProgram() == 23 && p.getProgramName (23) == "Custom Strobe" && p.isProgramEdited()
+           && value ("microphonics") == .125f && value ("ironHysteresis") == .875f
            && value ("opticalGrit") == .4125f, "Edited program recall");
     p.changeProgramName (23, {});
     p.setCurrentProgram (-1);
@@ -889,6 +1006,7 @@ void allocation()
     advance (e, 3200);
     check (e.frequency (0, 0) == 0 && std::abs (e.frequency (0, 1) - calibrated (1, 440)) < .01f, "Overlapping repeated key release");
 
+    p.microphonics = p.ironHysteresis = 0; // legacy silent coasting
     p.unison = true;
     p.banks[0][detune] = 12;
     p.banks[1][detune] = 24;
@@ -1001,6 +1119,19 @@ void rotorEditor()
     p.setCurrentProgram (0);
     for (auto id : { "v1_ampR", "v2_ampR", "dco_ampR" }) set (p, id, 2);
     for (auto id : { "v1_brake", "v2_brake" }) set (p, id, 2000);
+    int index = 128;
+    for (auto spec : { micSpec, ironSpec })
+    {
+        auto* param = p.state.getParameter (spec.id);
+        auto* knob = dynamic_cast<juce::Slider*> (panel->findChildWithID (spec.id));
+        check (param && param->isAutomatable() && param->getParameterIndex() == index++
+               && param->getDefaultValue() == spec.initial && knob && knob->isVisible(), "Mechanical control metadata");
+        param->setValueNotifyingHost (.75f);
+        check (std::abs (knob->getValue() - .75) < .0001, "Mechanical automation to UI");
+        knob->setValue (.25, juce::sendNotificationSync);
+        check (param->getValue() == .25f, "Mechanical gesture to host");
+        param->setValueNotifyingHost (spec.initial);
+    }
     int position = 74;
     for (auto spec : { crosstalkSpec, chassisSpec, distortionSpecs[0], distortionSpecs[1] })
     {
@@ -1138,7 +1269,7 @@ void scopeFifo()
 void stateAndMono()
 {
     Processor p, mono;
-    check (p.getParameters().size() == 128, "Host parameter count");
+    check (p.getParameters().size() == 130, "Host parameter count");
     juce::AudioBuffer<float> stereo (2, 512), single (1, 512);
     juce::MidiBuffer events;
     auto buses = mono.getBusesLayout();
@@ -1182,7 +1313,7 @@ void stateAndMono()
     for (int i = tree.getNumChildren(); --i >= 0;)
     {
         const auto id = tree.getChild (i).getProperty ("id").toString();
-        if (id == "opticalGrit" || id.startsWith ("motor") || id.startsWith ("seq") || id.startsWith ("arp") || id.endsWith ("DistType"))
+        if (id == "microphonics" || id == "ironHysteresis" || id == "opticalGrit" || id.startsWith ("motor") || id.startsWith ("seq") || id.startsWith ("arp") || id.endsWith ("DistType"))
             tree.removeChild (i, nullptr);
     }
     check (tree.getNumChildren() == 78, "1.5 state shape");
@@ -1203,6 +1334,7 @@ void stateAndMono()
     juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), legacy);
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
     auto value = [&] (const char* id) { return p.state.getRawParameterValue (id)->load(); };
+    check (value ("microphonics") == 0 && value ("ironHysteresis") == 0, "Legacy acoustic bypass");
     check (value ("opticalGrit") == 0 && value ("arpOn") == 0 && value ("voice2DistType") == 0 && value ("seq8Ratchet") == 0,
            "Legacy bypass settings");
     check (value ("crosstalkAmount") == .25f && value ("chassisResonance") == .35f
@@ -1305,6 +1437,7 @@ int main (int argc, char** argv)
         couplingAndStrobe();
         mechanicalEffects();
         modulation();
+        acousticAndIron();
         mechanics();
         pickup();
         pickupGrit();

@@ -242,8 +242,8 @@ class Dial final : public Slider
 {
 public:
     Dial (Processor& processor, const String& id, Spec description, String title, Colour colour,
-          bool horizontal)
-        : spec (description), caption (title), accent (colour), wide (horizontal)
+          bool horizontal, bool mechanicalTrim = false)
+        : spec (description), caption (title), accent (colour), wide (horizontal), trim (mechanicalTrim)
     {
         setComponentID (id);
         setName (processor.state.getParameter (id)->getName (60));
@@ -264,15 +264,16 @@ public:
     void paint (Graphics& g) override
     {
         const bool mini = getHeight() < 45;
-        const float r = mini ? 16.f : wide ? 26.f : getWidth() < 90 ? 20.f : getHeight() < 96 ? 23.f : 27.f;
+        const float r = mini ? 16.f : wide ? 26.f : trim ? 23.f : getWidth() < 90 ? 20.f : getHeight() < 96 ? 23.f : 27.f;
         const Point<float> c (mini ? 19.f : wide ? 31.f : getWidth() * .5f, getHeight() * .5f);
         const float start = -.39f * tau, end = .39f * tau;
         const float theta = jmap (float (valueToProportionOfLength (getValue())), start, end);
         const auto ink = isMouseOverOrDragging() ? accent.interpolatedWith (white, .45f) : accent;
         const int x = mini ? 44 : wide ? 67 : 0;
         const auto alignment = x > 0 ? Justification::centredLeft : Justification::centred;
-        label (g, caption, { x, x > 0 ? getHeight() / 2 - 18 : 0, getWidth() - x, 18 },
-               getHeight() == 88 && getWidth() == 108 ? 12.f : mini || getHeight() == 88 ? 13.f : 14.f,
+        const int pad = trim ? 5 : 0;
+        label (g, caption, { x + pad, x > 0 ? getHeight() / 2 - 18 : 0, getWidth() - x - 2 * pad, 18 },
+               trim ? 11.2f : mini || getHeight() == 88 ? 13.f : 14.f,
                amber, alignment, true);
         label (g, displayValue (spec, float (getValue())),
                { x, x > 0 ? getHeight() / 2 : getHeight() - 18, getWidth() - x, 18 },
@@ -320,7 +321,7 @@ private:
     Spec spec;
     String caption;
     Colour accent;
-    bool wide;
+    bool wide, trim;
     std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> attachment;
 };
 
@@ -670,7 +671,7 @@ public:
         addAndMakeVisible (motors);
         addAndMakeVisible (modulation);
         addAndMakeVisible (scope);
-        scope.setBounds (18, 85, 632, 116);
+        scope.setBounds (18, 85, 511, 116);
         addAndMakeVisible (preset);
         preset.setBounds (365, 5, 332, 34);
         for (int direction : { -1, 1 })
@@ -687,19 +688,22 @@ public:
             };
             addAndMakeVisible (button);
         }
-        const Spec mechanical[] { crosstalkSpec, chassisSpec, gritSpec, widthSpec };
-        const char* names[] { "CROSSTALK", "CHASSIS RES", "OPTICAL GRIT", "STEREO WIDTH" };
+        const Spec mechanical[] { crosstalkSpec, chassisSpec, gritSpec, micSpec, ironSpec, widthSpec };
+        const char* names[] { "CROSSTALK", "CHASSIS RES", "OPTICAL GRIT", "MICROPHONICS", "IRON HYSTERESIS", "STEREO WIDTH" };
         const char* hints[] { "Adjacent coil bleed up to 25% and magnetic pitch pulling.",
                               "Body resonance at 85 and 165 Hz during spin-up.",
                               "Disc reflectivity, optical slew, magnetic saturation and brush arcs.",
+                              "Bearing noise and shaft vibration. Follows Brake after key release.",
+                              "Shared magnetic saturation and driver ripple before each bank filter.",
                               "Scale the motor image from mono to the full pan or Split positions." };
-        for (int i = 0; i < 4; ++i)
+        constexpr int edges[] { 545, 628, 713, 802, 900, 1006, 1097 };
+        for (int i = 0; i < int (std::size (mechanical)); ++i)
         {
             const auto& spec = mechanical[i];
-            auto* knob = new Dial (p, spec.id, spec, names[i], amber, false);
+            auto* knob = new Dial (p, spec.id, spec, names[i], amber, false, true);
             controls.add (knob);
             knob->setTooltip (hints[i]);
-            knob->setBounds (665 + i * 108, 107, 108, 88);
+            knob->setBounds (edges[i], 107, edges[i + 1] - edges[i], 88);
             addAndMakeVisible (knob);
         }
         motors.setBounds (299, 41, 80, 32);
@@ -852,8 +856,8 @@ public:
         g.setColour (rim);
         g.drawVerticalLine (774, 21, 70);
         g.drawVerticalLine (947, 21, 70);
-        frame (g, { 662, 87, 438, 112 }, amber);
-        label (g, "MASTER   /   MECHANICAL", { 662, 88, 438, 18 }, 13, white, Justification::centred, true);
+        frame (g, { 541, 87, 559, 112 }, amber);
+        label (g, "MASTER   /   MECHANICAL", { 541, 88, 559, 18 }, 13, white, Justification::centred, true);
         if (g.clipRegionIntersects ({ 16, 856, 1088, 140 }))
         {
             frame (g, { 18, 858, 1084, 134 }, amber);

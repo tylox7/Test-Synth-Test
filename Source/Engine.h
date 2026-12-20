@@ -55,6 +55,8 @@ inline constexpr Spec distortionSpecs[] {
 };
 
 inline constexpr Spec gritSpec { "opticalGrit", "Optical Grit", "%", 0, 1, .5f, .35f };
+inline constexpr Spec micSpec { "microphonics", "Microphonics", "%", 0, 1, .5f, .40f };
+inline constexpr Spec ironSpec { "ironHysteresis", "Iron Hysteresis", "%", 0, 1, .5f, .45f };
 inline constexpr Spec widthSpec { "motorStereoWidth", "Motor Stereo Width", "%", 0, 1, .5f, .75f };
 inline constexpr Spec panSpecs[] {
     { "motor1Pan", "Motor 1 Pan", "pan", -1, 1, 0, -.8f },
@@ -105,6 +107,7 @@ struct Patch
     bool unison = false;
     std::array<bool, 2> fuzz {};
     float opticalGrit = gritSpec.initial;
+    float microphonics = micSpec.initial, ironHysteresis = ironSpec.initial;
     float split = 0, motorStereoWidth = widthSpec.initial;
     std::array<float, 8> motorPan {};
     float cross = crossSpec.initial, master = masterSpec.initial;
@@ -137,7 +140,7 @@ struct VoicePath
     Envelope ampEnv, filterEnv;
     void start();
     void stop (const Bank&, float rate);
-    float process (float input, const Bank&, float gain, float rate);
+    float process (float driven, const Bank&, float rate);
 };
 
 // One atomic snapshot per motor. Turns tracks strobe error in [0, 1).
@@ -157,7 +160,7 @@ struct MotorTolerances
 
 struct Pickup
 {
-    float selected = 0, coil = 0;
+    float selected = 0, coil = 0, whir = 0;
 };
 using Pickups = std::array<Pickup, 4>;
 float coupledInput (const Pickups&, int slot, float crosstalkAmount);
@@ -209,10 +212,25 @@ struct PickupModel
     Pickup read (float phase, float dt, float hz, int shape, const MotorTolerances&, float grit);
 };
 
+struct MagneticCore
+{
+    // One magnetic circuit per bank and stereo side.
+    float domain = 0, flux = 0, previous = 0;
+    float eddy = 0, retention = 0;
+    Filter filter;
+    void prepare (float rate);
+    float magnetise (float input, float amount);
+};
+
 struct Motor : VoicePath
 {
     MotorTolerances tolerances {};
     PickupModel pickup;
+    Filter::Stage friction;
+    uint32_t bearingSeed = 1;
+    float driverPhase = 0, load = 0;
+    float whir (float rate);
+    float ripple (float rate, float velocity);
     double rotorPhase = 0, displayTurns = 0, currentRPM = 0;
     float pitchRatio = 1, gainTrim = 1;
     float lastTimeMs = 0, slew = 0;
@@ -223,8 +241,10 @@ struct Motor : VoicePath
     int countdown = 0;
     void prepare (int motorIndex, float rate);
     void advanceRotation (float targetHz, const Bank&, float rate);
-    Pickup generate (float target, const Bank&, float rate, float grit = gritSpec.initial);
+    Pickup generate (float target, const Bank&, float rate, float grit = gritSpec.initial,
+                     float velocity = 1, float iron = 0);
     float filterPickup (float raw, const Bank&, float gain, float rate);
+    float preFilter = 0;
 };
 
 struct Dco : VoicePath
@@ -306,6 +326,7 @@ private:
     std::array<FuzzBus, 2> fuzzBuses {};
     Stereo dc;
     std::array<Chassis, 2> chassis;
+    std::array<std::array<MagneticCore, 2>, 2> cores;
     std::array<AnalogDistortion, 2> saturation;
     std::array<float, 2> motorMix {};
     float rate = 48000, smoothing = 0, modSmoothing = 0, dcRate = 0;

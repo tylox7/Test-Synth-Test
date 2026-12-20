@@ -2,6 +2,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cstdio>
+#include <cmath>
+#include <initializer_list>
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
@@ -58,7 +60,27 @@ int wmain (int argc, wchar_t* argv[])
     REQUIRE (component->queryInterface (IConnectionPoint_iid, (void**) &a) == kResultOk);
     REQUIRE (controller->queryInterface (IConnectionPoint_iid, (void**) &b) == kResultOk);
     REQUIRE (a->connect (b) == kResultOk && b->connect (a) == kResultOk);
-    REQUIRE (controller->getParameterCount() >= 128);
+    REQUIRE (controller->getParameterCount() >= 130);
+    // JUCE 8 maps the stable string IDs to 31-bit VST3 IDs.
+    for (const char* id : { "microphonics", "ironHysteresis" })
+    {
+        ParamID key = 0;
+        for (const char* c = id; *c; ++c) key = 31 * key + *c;
+        bool found = false;
+        for (int32 i = 0; i < controller->getParameterCount(); ++i)
+        {
+            ParameterInfo parameter {};
+            REQUIRE (controller->getParameterInfo (i, parameter) == kResultOk);
+            if (parameter.id != (key & 0x7fffffffu)) continue;
+            REQUIRE (parameter.flags & ParameterInfo::kCanAutomate);
+            REQUIRE (parameter.stepCount == 0);
+            const double expected = *id == 'm' ? .40 : .45;
+            REQUIRE (std::abs (parameter.defaultNormalizedValue - expected) < .0001);
+            found = true;
+            break;
+        }
+        REQUIRE (found);
+    }
 
     IAudioProcessor* audio = nullptr;
     REQUIRE (component->queryInterface (IAudioProcessor_iid, (void**) &audio) == kResultOk);

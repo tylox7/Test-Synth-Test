@@ -23,7 +23,7 @@ public:
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 8.1; }
+    double getTailLengthSeconds() const override { return 12.0; }
     int getNumPrograms() override { return FactoryPresets::size; }
     int getCurrentProgram() override { return program.load(); }
     void setCurrentProgram (int index) override;
@@ -92,6 +92,7 @@ private:
     float historyClock = 0;
     std::atomic<float> *crossValue, *masterValue;
     std::atomic<float> *crosstalkValue, *chassisValue, *widthValue, *gritValue;
+    std::atomic<float> *micValue, *ironValue;
     std::array<std::atomic<float>*, 8> panValues {};
     std::array<std::atomic<float>*, 2> distortionValues {};
     static_assert (std::atomic<RotorState>::is_always_lock_free);
